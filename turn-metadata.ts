@@ -1,4 +1,5 @@
 export const contextUsageKey = "antigravity/contextUsage"
+export const appliedEffortKey = "antigravity/appliedEffort"
 
 export function readContextUsage(value: unknown) {
   if (!value || typeof value !== "object" || !("used" in value) || !("size" in value)) return
@@ -9,3 +10,11 @@ export function readContextUsage(value: unknown) {
 }
 
 export type ContextUsage = NonNullable<ReturnType<typeof readContextUsage>>
+
+export function turnMetadata(usage: ContextUsage | undefined, effort: string | undefined) {
+  if (!usage && !effort) return
+  return {
+    ...(usage && { [contextUsageKey]: usage }),
+    ...(effort && { [appliedEffortKey]: effort }),
+  }
+}

@@ -1,6 +1,16 @@
 import type { Plugin } from "@opencode/plugin/tui"
 import { createMemo, Show } from "solid-js"
-import { contextUsageKey, readContextUsage } from "./context-usage"
+import { contextUsageKey, readContextUsage, type ContextUsage } from "./turn-metadata"
+
+// Match OpenCode's prompt footer format for the context counts reported by ACP.
+function formatContextUsage({ used, size }: ContextUsage) {
+  const tokens = used >= 999_950
+    ? `${(used / 1_000_000).toFixed(1)}M`
+    : used >= 1_000
+      ? `${(used / 1_000).toFixed(1)}K`
+      : String(used)
+  return `${tokens} (${Math.round((used / size) * 100)}%)`
+}
 
 export function registerContextFooter(ctx: Plugin.Context, providerID: string) {
   ctx.ui.slot({
@@ -13,7 +23,6 @@ export function registerContextFooter(ctx: Plugin.Context, providerID: string) {
         const messages = ctx.data.session.message.list(props.sessionID)
         const boundary = ctx.data.session.get(props.sessionID)?.revert?.messageID
         const end = boundary ? messages.findIndex((message) => message.id === boundary) : messages.length
-        let newerTurn = false
         for (let index = end - 1; index >= 0; index--) {
           const message = messages[index]
           if (message.type === "user" && message.text.trim() === "/agy-clear") break
@@ -21,11 +30,7 @@ export function registerContextFooter(ctx: Plugin.Context, providerID: string) {
           if (!compacted && (message.type !== "assistant" || message.time.completed === undefined)) continue
           if (message.model?.providerID !== providerID || message.model.id !== selected.modelID) break
           const usage = readContextUsage(message.native?.[contextUsageKey])
-          if (usage) {
-            const percent = Math.round((usage.used / usage.size) * 100)
-            return newerTurn ? `${percent}% context (last reported)` : `${percent}% context`
-          }
-          newerTurn = true
+          if (usage) return formatContextUsage(usage)
           if (compacted) break
         }
       })

@@ -12,16 +12,42 @@ export default Plugin.define({
   id: "test.antigravity-mock-parent",
   async setup(ctx) {
     if (process.env.AGY_MOCK_FEATURES) {
-      await ctx.command.transform((editor) => editor.add({
-        name: "mock-bring-back",
-        description: "Write a test side-chat result",
-        execute: async ({ sessionID }) => {
-          await ctx.session.synthetic({
-            sessionID, text: "Side chat found the missing fixture.",
-            description: "Mock side-chat result", metadata: { source: "sidechat" }, resume: false,
-          })
-        },
-      }))
+      await ctx.command.transform((editor) => {
+        editor.add({
+          name: "mock-bring-back",
+          description: "Write a test side-chat result",
+          execute: async ({ sessionID }) => {
+            await ctx.session.synthetic({
+              sessionID, text: "Side chat found the missing fixture.",
+              description: "Mock side-chat result", metadata: { source: "sidechat" }, resume: false,
+            })
+          },
+        })
+        editor.add({
+          name: "mock-check-compaction",
+          description: "Check the stored compaction recovery transcript",
+          execute: async ({ sessionID }) => {
+            const [checkpoint] = await ctx.session.context({ sessionID })
+            if (checkpoint?.type !== "compaction" || checkpoint.status !== "completed")
+              throw new Error("Expected a completed compaction")
+            const recent = checkpoint.metadata?.recent
+            if (typeof recent !== "string") throw new Error("No recovery transcript was stored")
+            const transcript: Array<{ role: string; text?: string }> = JSON.parse(recent.slice(recent.indexOf("\n\n") + 2))
+            const userTexts = transcript.filter((entry) => entry.role === "user").map((entry) => entry.text)
+            if (!userTexts.includes("Ask mock") || !userTexts.includes("Check compact continuity"))
+              throw new Error("Repeated compaction lost the earlier or newer history")
+            const summary = checkpoint.summary
+            if (!summary.includes("## Recent requests") || !summary.includes("## Latest updates") ||
+                !summary.includes("Check compact continuity") ||
+                !summary.includes("Antigravity continued in the compacted conversation") ||
+                summary.includes("Earlier messages from this OpenCode conversation.") || summary.includes('"role":"tool"'))
+              throw new Error("Expected a readable recap even when Antigravity returned no text")
+            await ctx.session.synthetic({
+              sessionID, text: "Recovery transcript was retained", description: "Recovery transcript was retained", resume: false,
+            })
+          },
+        })
+      })
     }
     await ctx.provider.transform((editor) => editor.add({
       info: { ...Provider.Info.empty(providerID), activation: "enabled", package: `aisdk:${packageName}` },

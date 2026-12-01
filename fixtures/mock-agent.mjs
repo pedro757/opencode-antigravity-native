@@ -22,6 +22,7 @@ let approvalFor
 let slow
 let questionFor
 let firstFeatureSession
+let compactedSession
 let freshFeatureSession
 let rewindFeatureSession
 const sessionId = fullAccess ? "unrestricted-test" : "test"
@@ -140,8 +141,17 @@ rl.on("line", (line) => {
           return result(id, { stopReason: "end_turn" })
         }
         if (text === "/compact") {
-          chunk("agent_message_chunk", `Native compaction ran at ${configOptions[1].currentValue}`)
+          if (compactedSession && currentSession !== compactedSession)
+            throw Error("Repeated compaction must keep the same native conversation")
+          if (!compactedSession) chunk("agent_message_chunk", `Native compaction ran at ${configOptions[1].currentValue}`)
+          compactedSession = currentSession
           update({ sessionUpdate: "usage_update", used: 1200, size: 10000 })
+          return result(id, { stopReason: "end_turn" })
+        }
+        if (text?.endsWith("Check compact continuity")) {
+          if (currentSession !== compactedSession || text !== "Check compact continuity")
+            throw Error("Compaction must keep the native conversation without resending its transcript")
+          chunk("agent_message_chunk", "Antigravity continued in the compacted conversation")
           return result(id, { stopReason: "end_turn" })
         }
         if (text === "After clear") {

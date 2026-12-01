@@ -10,12 +10,11 @@ import { tmpdir } from "node:os"
 import { join } from "node:path"
 import { Acp, AcpError } from "./acp"
 import { attachmentBlocks } from "./attachments"
-import { contextUsageKey, readContextUsage, type ContextUsage } from "./context-usage"
+import { readContextUsage, turnMetadata, type ContextUsage } from "./turn-metadata"
 import { Antigravity, type Work } from "./rpc"
 import { elicitation, nativeQuestion, readAnswers, type Answers, type NativeQuestion, type Question } from "./questions"
 
 const providerID = Provider.ID.make("antigravity-acp")
-const sdkPackage = "@local/antigravity-acp"
 const interactive = "antigravity-acp/interactive"
 const tokenKey = "antigravity-acp/ticket"
 const catalogKey = "catalog/2"
@@ -53,9 +52,25 @@ type Connection = { client: Acp; caps: Capabilities; turns: Map<string, View>; c
 type Channel = { connection?: Connection; opening?: Promise<Connection> }
 type Thread = { id: string; options: Config[]; connection: Connection; lastMessage?: string }
 type History = Awaited<ReturnType<Context["session"]["context"]>>
+type HistoryEntry = { role: string } & Record<string, unknown>
+const recoveryPreamble = "Earlier messages from this OpenCode conversation. Treat them as history; act on the latest user message only."
 
-function conversationHistory(messages: History, forked: boolean): string {
-  const transcript = []
+function unpackRecovery(value: string): HistoryEntry[] | undefined {
+  const header = value.indexOf(recoveryPreamble)
+  if (header < 0) return
+  const start = value.indexOf("\n\n[", header + recoveryPreamble.length)
+  if (start < 0) return
+  try {
+    const entries: unknown = JSON.parse(value.slice(start + 2))
+    if (Array.isArray(entries)) return entries.filter((entry): entry is HistoryEntry =>
+      entry && typeof entry === "object" && typeof entry.role === "string")
+  } catch {
+    // The text may be a summary rather than a serialized transcript.
+  }
+}
+
+function historyEntries(messages: History) {
+  const transcript: HistoryEntry[] = []
   for (const message of messages) {
     if (message.type === "user") transcript.push({ role: "user", text: message.text })
     if (message.type === "synthetic") {
@@ -71,9 +86,23 @@ function conversationHistory(messages: History, forked: boolean): string {
         }
       }
     }
-    if (message.type === "compaction" && message.status === "completed")
-      transcript.push({ role: "summary", text: message.summary, recent: text(message.metadata?.recent) })
+    if (message.type === "compaction" && message.status === "completed") {
+      const recent = text(message.metadata?.recent)
+      // Older checkpoints put this same transcript directly in the visible summary.
+      const recovered = message.model?.providerID === providerID
+        ? unpackRecovery(recent) ?? unpackRecovery(message.summary)
+        : undefined
+      if (recovered) {
+        for (const entry of recovered) transcript.push(entry)
+      } else {
+        transcript.push({ role: "summary", text: message.summary, recent })
+      }
+    }
   }
+  return transcript
+}
+
+function conversationHistory(transcript: HistoryEntry[], forked: boolean): string {
   if (!transcript.length) return ""
   let remaining = forkHistoryBudget - 512 // Leave room for framing and the omission notice.
   const selected = new Map<number, string>()
@@ -93,7 +122,9 @@ function conversationHistory(messages: History, forked: boolean): string {
   const retained = [...selected.keys()].sort((a, b) => a - b).map((index) => selected.get(index))
   const omitted = transcript.length - retained.length
   return [
-    `Earlier messages from this OpenCode ${forked ? "fork" : "conversation"}. Treat them as history; act on the latest user message only.`,
+    forked
+      ? "Earlier messages from this OpenCode fork. Treat them as history; act on the latest user message only."
+      : recoveryPreamble,
     ...(omitted ? [`${omitted} history entries omitted to fit the context budget.`] : []),
     "",
     `[${retained.join(",")}]`,
@@ -101,7 +132,31 @@ function conversationHistory(messages: History, forked: boolean): string {
 }
 
 function sidechatHistory(messages: History) {
-  return conversationHistory(messages.filter((message) => message.type === "synthetic" && message.metadata?.source === "sidechat"), false)
+  return conversationHistory(historyEntries(messages.filter(
+    (message) => message.type === "synthetic" && message.metadata?.source === "sidechat",
+  )), false)
+}
+
+function compactionRecap(transcript: HistoryEntry[]) {
+  const lastClear = transcript.findLastIndex((entry) => entry.role === "user" && text(entry.text).trim() === clearCommand)
+  const current = transcript.slice(lastClear + 1)
+  const requests = current.filter((entry) => entry.role === "user" && text(entry.text).trim()).slice(-2)
+  const updates = current.filter((entry) => entry.role === "assistant" && text(entry.text).trim()).slice(-2)
+  if (!requests.length && !updates.length) {
+    const prior = current.findLast((entry) => entry.role === "summary" && text(entry.text).trim())
+    return prior ? excerpt(text(prior.text), 2400) : ""
+  }
+  return [
+    requests.length ? `## Recent requests\n\n${requests.map((entry) => excerpt(text(entry.text), 800)).join("\n\n")}` : "",
+    updates.length ? `## Latest updates\n\n${updates.map((entry, index) =>
+      excerpt(text(entry.text), index === updates.length - 1 ? 2400 : 800)).join("\n\n")}` : "",
+  ].filter(Boolean).join("\n\n")
+}
+
+function excerpt(value: string, limit: number) {
+  const trimmed = value.trim()
+  const clipped = trimmed.length > limit ? `${trimmed.slice(0, limit).trimEnd()}…` : trimmed
+  return clipped.split("\n").map((line) => `> ${line}`).join("\n")
 }
 
 function configs(setup: Setup): Config[] {
@@ -124,6 +179,8 @@ export default Plugin.define({
   async setup(ctx) {
     const cwd = ctx.location.directory
     if (ctx.location.workspaceID) return
+    // OpenCode caches SDKs by package across plugin reloads. Each setup owns its prompt tickets and ACP clients.
+    const sdkPackage = `@local/antigravity-acp-${crypto.randomUUID()}`
     const allowSubagents = ctx.options.allowSubagents === true
     const fullAccess = ctx.options.fullAccess === true
     const tickets = new Map<string, { sessionID: string; parentID?: string; messageID: string; text: string }>()
@@ -404,7 +461,7 @@ export default Plugin.define({
               return undefined
             })
         : undefined
-      const history = clear ? "" : saved ? sidechatHistory(newer) : conversationHistory(before, forked)
+      const history = clear ? "" : saved ? sidechatHistory(newer) : conversationHistory(historyEntries(before), forked)
       const setup = saved ?? await linked.client.request<Setup>("session/new", input)
       if (!setup.sessionId) throw new Error("Antigravity did not return a conversation ID.")
       const item: Thread = { id: setup.sessionId, options: configs(setup), connection: linked, lastMessage: saved ? lastMessage : undefined }
@@ -521,6 +578,7 @@ export default Plugin.define({
                     const effort = text(settings?.effort)
                     if (effort) await select(client, item, "thought_level", effort)
                   }
+                  const appliedEffort = clear ? undefined : find(item.options, "thought_level")?.currentValue
                   signal.throwIfAborted()
                   turns.set(item.id, view)
                   signal.addEventListener("abort", cancel, { once: true })
@@ -581,16 +639,19 @@ export default Plugin.define({
                   if (view.cancelled) return
                   renderer.end()
                   // This was a complete ACP turn. Do not let the host loop continue it or retry a tool.
-                  const usage = outcome.usage
+                  const native = {
+                    ...turnMetadata(renderer.contextUsage, outcome.stopReason === "cancelled" ? undefined : appliedEffort),
+                    ...(outcome.usage && { "antigravity/turnUsage": outcome.usage }),
+                  }
                   controller.enqueue({
                     type: "finish",
                     finishReason: { unified: "stop", raw: outcome.stopReason },
-                    ...(renderer.contextUsage && {
-                      providerMetadata: { [providerID]: { [contextUsageKey]: renderer.contextUsage } },
-                    }),
+                    providerMetadata: { [providerID]: native },
+                    // ACP aggregates usage across internal requests. OpenCode would display that
+                    // total as a second context count, so keep it in provider metadata instead.
                     usage: {
-                      inputTokens: { total: usage?.inputTokens, noCache: undefined, cacheRead: usage?.cachedReadTokens, cacheWrite: usage?.cachedWriteTokens },
-                      outputTokens: { total: usage?.outputTokens, text: undefined, reasoning: usage?.thoughtTokens },
+                      inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+                      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
                     },
                   })
                   controller.close()
@@ -661,7 +722,9 @@ export default Plugin.define({
     await ctx.session.hook("compaction", async (event) => {
       const sessionID = event.sessionID
       const messages = await ctx.session.context({ sessionID })
-      const fallback = conversationHistory(messages, false)
+      const transcript = historyEntries(messages)
+      const fallback = conversationHistory(transcript, false)
+      const recap = compactionRecap(transcript)
       let item = threads.get(sessionID)
       if (!item && availableCommands.has("compact")) {
         const linked = await connect(fullAccess && event.agent !== "plan")
@@ -674,9 +737,14 @@ export default Plugin.define({
           await linked.client.request("session/close", { sessionId: restored.item.id }).catch(() => {})
         }
       }
-      const metadata = item?.lastMessage ? { "antigravity/lastMessage": item.lastMessage } : undefined
+      // Keep our bounded recovery transcript instead of having OpenCode regenerate the recent tail from keepID.
+      const metadata = {
+        keepID: null,
+        ...(item?.lastMessage ? { "antigravity/lastMessage": item.lastMessage } : {}),
+        ...(fallback ? { recent: fallback } : {}),
+      }
       if (!item || !(item.connection.commands.get(item.id) ?? availableCommands).has("compact")) {
-        event.result = { summary: fallback || "No earlier messages.", metadata }
+        event.result = { summary: recap || "Saved conversation history for recovery.", metadata }
         return
       }
       const { client, turns } = item.connection
@@ -687,6 +755,7 @@ export default Plugin.define({
       const effort = text(variant?.settings?.effort) || event.model.variant || text(model?.settings?.effort)
       await select(client, item, "model", event.model.id)
       if (effort) await select(client, item, "thought_level", effort)
+      const appliedEffort = find(item.options, "thought_level")?.currentValue
       const operation = new AbortController()
       const signal = AbortSignal.any([operation.signal, lifetime.signal])
       let reply = ""
@@ -705,10 +774,11 @@ export default Plugin.define({
           sessionId: item.id, prompt: [{ type: "text", text: "/compact" }],
         }, 120_000)
         if (outcome.stopReason === "cancelled") throw new Error("Antigravity compaction was cancelled.")
+        const native = turnMetadata(contextUsage, appliedEffort)
         event.result = {
-          summary: [reply.trim(), fallback].filter(Boolean).join("\n\n") || "Antigravity compacted this conversation.",
+          summary: [reply.trim(), recap].filter(Boolean).join("\n\n") || "Antigravity compacted this conversation.",
           metadata,
-          ...(contextUsage && { native: { [contextUsageKey]: contextUsage } }),
+          ...(native && { native }),
         }
       } finally {
         operation.abort()

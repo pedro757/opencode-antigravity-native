@@ -4,6 +4,7 @@ import argparse
 import json
 from pathlib import Path
 import shlex
+import shutil
 import subprocess
 import tempfile
 import time
@@ -17,12 +18,19 @@ mode.add_argument("--full-access", action="store_true", help="Test opt-in approv
 mode.add_argument("--fork", action="store_true", help="Test inherited context with a mock agent")
 mode.add_argument("--features", action="store_true", help="Test Antigravity questions, native steering, and session controls")
 mode.add_argument("--variants", action="store_true", help="Test explicit thinking levels and resetting to Default")
+mode.add_argument("--selection", action="store_true", help="Test carrying the Antigravity model across agents and worktrees")
+mode.add_argument("--reload", action="store_true", help="Test sending a message after a server plugin hot reload")
 args = parser.parse_args()
 here = Path(__file__).resolve().parent
 workspace = tempfile.TemporaryDirectory(prefix="antigravity-native-test-", ignore_cleanup_errors=True)
 project = Path(workspace.name)
 config = project / "config"
 config.mkdir()
+if args.reload:
+    copy = project / "plugin"
+    shutil.copytree(here, copy, ignore=shutil.ignore_patterns(".git"))
+    here = copy
+directory = project
 tmux = ["tmux", "-S", str(project / "tmux")]
 
 
@@ -55,6 +63,19 @@ settings = {"plugins": [str(here)]}
 if args.features:
     settings["plugins"].append(str(here / "fixtures/mock-parent"))
     settings["agents"] = {"title": {"model": "mock-parent/test"}}
+if args.selection:
+    settings["plugins"].append(str(here / "fixtures/mock-parent"))
+    settings["model"] = "mock-parent/test"
+    settings["agents"] = {"title": {"model": "mock-parent/test"}}
+    directory = project / "project"
+    worktree = project / "selection-worktree"
+    subprocess.run(["git", "init", "-qb", "main", str(directory)], check=True)
+    subprocess.run(
+        ["git", "-C", str(directory), "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+         "commit", "-qm", "Initial commit", "--allow-empty"],
+        check=True,
+    )
+    subprocess.run(["git", "-C", str(directory), "worktree", "add", "-qb", "selection", str(worktree)], check=True)
 if args.full_access:
     settings = {
         "plugins": [{"package": str(here), "options": {"fullAccess": True}}],
@@ -88,7 +109,7 @@ if args.features:
     env["AGY_MOCK_FEATURES"] = "1"
     (project / "test-attachment.txt").write_text("Fixture attachment contents\n")
 program = ["bun", "run", "--cwd", args.checkout, "dev"] if args.checkout else ["opencode"]
-command = ["env", *(f"{key}={value}" for key, value in env.items()), *program, "--standalone", str(project)]
+command = ["env", *(f"{key}={value}" for key, value in env.items()), *program, "--standalone", str(directory)]
 tm("new-session", "-d", "-s", "smoke", "-x", "126", "-y", "39", shlex.join(command) + " || read -r _")
 try:
     wait("ctrl+p")
@@ -105,13 +126,58 @@ try:
         wait("Select variant")
         keys("Enter")
         wait("Select variant", present=False)
-    if args.variants:
+    if args.reload:
+        send("Before plugin reload")
+        wait("Mock reply: Before plugin reload")
+        entrypoint = here / "index.ts"
+        entrypoint.write_text(entrypoint.read_text().replace('name: "Google Antigravity",', 'name: "Antigravity reloaded",'))
+        wait("Gemini test Antigravity reloaded")
+        send("After plugin reload")
+        wait("Mock reply: After plugin reload")
+    elif args.selection:
+        send("/variants")
+        wait("Select variant")
+        keys("Up", "Enter")
+        wait("Select variant", present=False)
+        send("/worktrees")
+        wait("selection-worktree")
+        keys("-l", "selection-worktree")
+        keys("Enter")
+        wait(":selection")
+        wait("Build · Gemini test Google Antigravity · xhigh")
+        keys("BTab")
+        wait("Plan · Gemini test Google Antigravity · xhigh")
+        send("Check variant worktree")
+        wait("ACP variant: gemini-test/xhigh")
+        keys("BTab")
+        wait("Build · Gemini test Google Antigravity · xhigh")
+        send("Check variant agent")
+        wait("ACP variant: gemini-test/xhigh (turn 2)")
+        keys("-l", f"/cd {directory}")
+        wait("/cd ")
+        keys("Enter")
+        if "/cd " in tm("capture-pane", "-p", "-t", "smoke"):
+            keys("Enter")
+        wait(":main")
+        wait("ACP variant: gemini-test/xhigh (turn 2)")
+        wait("Build · Gemini test Google Antigravity · xhigh")
+        send("/models")
+        wait("Search models")
+        keys("-l", "Mock parent model")
+        wait("Mock parent model")
+        keys("Enter")
+        wait("Search models", present=False)
+        send("Ask the other provider")
+        wait("Other provider answered")
+    elif args.variants:
         send("/variants")
         wait("Select variant")
         keys("Down", "Down", "Enter")
         wait("Select variant", present=False)
         send("Check variant explicit")
         wait("ACP variant: gemini-test/high (turn 1)")
+        wait("Gemini test Google Antigravity · high")
+        wait("Last agy effort:", present=False)
         send("/variants")
         wait("Select variant")
         keys("Up", "Up", "Enter")
@@ -182,17 +248,26 @@ try:
         keys("-l", "Deliver queued turn")
         keys("C-x", "Enter")
         wait("Mock reply: Deliver queued turn")
-        wait("33% context")
+        wait("3.3K (33%)")
         send("Reply without context telemetry")
         wait("Mock reply: Reply without context telemetry")
-        wait("33% context (last reported)")
+        wait("3.3K (33%)")
+        wait("(last reported)", present=False)
         send("/variants")
         wait("Select variant")
         keys("Up", "Enter")
         wait("Select variant", present=False)
         send("/compact")
         wait("Native compaction ran at xhigh")
-        wait("12% context")
+        wait("Recent requests")
+        wait("Latest updates")
+        wait("1.2K (12%)")
+        assert "Earlier messages from this OpenCode conversation." not in tm("capture-pane", "-p", "-t", "smoke")
+        send("Check compact continuity")
+        wait("Antigravity continued in the compacted conversation")
+        send("/compact")
+        send("/mock-check-compaction verify")
+        wait("Recovery transcript was retained")
         send("/variants")
         wait("Select variant")
         keys("Down", "Enter")
@@ -200,7 +275,7 @@ try:
         send("/agy-clear")
         keys("Enter")
         wait("Started a fresh Antigravity conversation")
-        wait("12% context", present=False)
+        wait("1.2K (12%)", present=False)
         send("After clear")
         wait("A fresh Antigravity session answered")
         send("/mock-bring-back")
@@ -239,14 +314,14 @@ try:
         wait("Antigravity activity", present=False)
         send("Keep this decision")
         wait("Mock reply: Keep this decision")
-        wait("33% context")
+        wait("3.3K (33%)")
         send("Remove this decision")
         wait("Mock reply: Remove this decision")
-        wait("36% context")
+        wait("7.2K (36%)")
         send("/undo")
-        wait("33% context")
+        wait("3.3K (33%)")
         keys("C-c", "C-x", "r")
-        wait("36% context")
+        wait("7.2K (36%)")
         send("/undo")
         wait("Mock reply: Remove this decision", present=False)
         keys("C-c")

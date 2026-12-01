@@ -31,9 +31,9 @@ In OpenCode, run `/reload` if needed, open `/models`, and select a model under
 **Google Antigravity**. The plugin lists the models and thinking levels offered
 by your `agy acp` session. Use `/variants` to change the thinking level or
 restore **Default** for the selected model. Send a text prompt with **Enter**.
-OpenCode applies its selection before dispatching a turn. Opening the same
-conversation separately in `agy` uses the CLI's own effort default; pass
-`--effort` if you want that invocation to use a specific level.
+OpenCode displays the selected variant next to the model and applies it before
+dispatching each turn. A separately launched `agy` uses its own effort setting
+when reopening the conversation.
 
 Session titles use OpenCode's built-in title agent. For automatic titles, set
 `agents.title.model` to an available non-Antigravity model; the ACP bridge only
@@ -83,8 +83,8 @@ or tools. Later messages continue in the new conversation.
 - Attach files in the native composer. The bridge sends supported image and
   audio blocks directly, embeds small text files, and supplies other files as
   links to private temporary copies.
-- The prompt footer shows the percentage of the context window Antigravity
-  reports after a turn or compaction.
+- The prompt footer shows context tokens and percentage in OpenCode’s usual
+  format, using the counts Antigravity reports after a turn or compaction.
 - Answer Antigravity questions in OpenCode's built-in question menu. Use
   `/agy-answer` to refresh pending questions. `/agy-work` shows task steps,
   reported subagent updates, child transcripts when Antigravity exposes them,

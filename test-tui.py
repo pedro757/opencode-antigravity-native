@@ -18,7 +18,7 @@ mode.add_argument("--full-access", action="store_true", help="Test opt-in approv
 mode.add_argument("--fork", action="store_true", help="Test inherited context with a mock agent")
 mode.add_argument("--features", action="store_true", help="Test Antigravity questions, native steering, and session controls")
 mode.add_argument("--variants", action="store_true", help="Test explicit thinking levels and resetting to Default")
-mode.add_argument("--selection", action="store_true", help="Test carrying the Antigravity model across agents and worktrees")
+mode.add_argument("--selection", action="store_true", help="Test model selection across agents and worktrees")
 mode.add_argument("--reload", action="store_true", help="Test sending a message after a server plugin hot reload")
 args = parser.parse_args()
 here = Path(__file__).resolve().parent
@@ -167,6 +167,15 @@ try:
         wait("Mock parent model")
         keys("Enter")
         wait("Search models", present=False)
+        wait("Build · Mock parent model mock-parent")
+        # Selecting a worktree opens a fresh composer. The destination still
+        # remembers Gemini from earlier in this test.
+        send("/worktrees")
+        wait("selection-worktree")
+        keys("-l", "selection-worktree")
+        keys("Enter")
+        wait(":selection")
+        wait("Build · Mock parent model mock-parent")
         send("Ask the other provider")
         wait("Other provider answered")
     elif args.variants:

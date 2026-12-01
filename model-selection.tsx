@@ -23,7 +23,7 @@ function isComposer(value: unknown): value is Composer {
     typeof context.model.trackSessionCommit === "function"
 }
 
-export function keepAntigravityModel(ctx: Plugin.Context, providerID: string) {
+export function keepModelSelection(ctx: Plugin.Context, providerID: string) {
   ctx.ui.slot({
     append: "app",
     render() {
@@ -38,6 +38,7 @@ export function keepAntigravityModel(ctx: Plugin.Context, providerID: string) {
       let previous: {
         projectID: string
         directory: string
+        homeDirectory?: string
         sessionID?: string
         agent: string
         model?: Selection
@@ -56,16 +57,26 @@ export function keepAntigravityModel(ctx: Plugin.Context, providerID: string) {
         const sessionID = route.type === "session" ? route.sessionID : undefined
         const projectID = location.project.id
         const directory = location.directory
+        // The router changes before OpenCode switches the catalog to the destination.
+        const homeDirectory = route.type === "home"
+          ? (route as { location?: { directory: string } }).location?.directory ?? ctx.data.location.default().directory
+          : undefined
+        if (homeDirectory && homeDirectory !== previous?.homeDirectory && homeDirectory !== directory) return
+        if (sessionID && ctx.data.session.get(sessionID)?.location.directory !== directory) return
         const model = ctx.ui.model.current()
-        if (previous && (sessionID !== previous.sessionID || directory !== previous.directory || agent !== previous.agent)) {
-          const sameSession = sessionID !== undefined && sessionID === previous.sessionID
-          // Selecting a worktree can also open a fresh composer in the same project.
-          const sameProjectHome = sessionID === undefined && projectID === previous.projectID
-          restore = (sameSession || sameProjectHome) && previous.model?.providerID === providerID
-            ? previous.model
-            : undefined
+        if (previous) {
+          const sessionChanged = sessionID !== previous.sessionID
+          const directoryChanged = directory !== previous.directory
+          const agentChanged = agent !== previous.agent
+          if (sessionChanged || directoryChanged || agentChanged) {
+            // A worktree change can move the current session or open a fresh composer in the same project.
+            const sameSession = sessionID !== undefined && !sessionChanged
+            const sameProjectHome = sessionID === undefined && projectID === previous.projectID
+            const keepModel = directoryChanged || (agentChanged && previous.model?.providerID === providerID)
+            restore = (sameSession || sameProjectHome) && keepModel ? previous.model : undefined
+          }
         }
-        previous = { projectID, directory, agent, sessionID, model: restore ?? model }
+        previous = { projectID, directory, homeDirectory, agent, sessionID, model: restore ?? model }
         if (!restore || !composer.model.catalogReady) return
         const selected = restore
         restore = undefined
@@ -74,8 +85,7 @@ export function keepAntigravityModel(ctx: Plugin.Context, providerID: string) {
           return
         }
         untrack(() => {
-          if (model?.providerID !== selected.providerID || model.modelID !== selected.modelID)
-            composer.model.set(selected)
+          composer.model.set(selected)
           const current = ctx.ui.model.current()
           if (current?.providerID === selected.providerID && current.modelID === selected.modelID &&
             current.variant !== selected.variant)

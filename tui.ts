@@ -1,7 +1,7 @@
 import { Plugin } from "@opencode/plugin/tui"
 import type { KeyEvent } from "@opentui/core"
 import { registerContextFooter } from "./context-footer"
-import { keepAntigravityModel } from "./model-selection"
+import { keepModelSelection } from "./model-selection"
 import { questionSource, type NativeQuestion } from "./questions"
 import { Antigravity, type Work } from "./rpc"
 
@@ -17,7 +17,7 @@ export default Plugin.define({
   id: "local.antigravity-native",
   setup(ctx) {
     registerContextFooter(ctx, providerID)
-    keepAntigravityModel(ctx, providerID)
+    keepModelSelection(ctx, providerID)
     const session = ctx.client.session
     const prompt = session.prompt
     let pending: { text: string; sessionID?: string; forkOf?: string; expires: number } | undefined

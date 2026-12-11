@@ -1,6 +1,7 @@
 """Smoke-test the native composer and transcript in an isolated tmux server."""
 
 import argparse
+import base64
 import json
 from pathlib import Path
 import shlex
@@ -20,6 +21,7 @@ mode.add_argument("--features", action="store_true", help="Test Antigravity ques
 mode.add_argument("--variants", action="store_true", help="Test explicit thinking levels and resetting to Default")
 mode.add_argument("--selection", action="store_true", help="Test model selection across agents and worktrees")
 mode.add_argument("--reload", action="store_true", help="Test sending a message after a server plugin hot reload")
+mode.add_argument("--upgrades", action="store_true", help="Test 1.5.22-1.5.24 ACP upgrades: fork, multi-diff, -32002, modes, usage, cleanup, cmd, attach, auth, steps, workflow, url elicitation")
 args = parser.parse_args()
 here = Path(__file__).resolve().parent
 workspace = tempfile.TemporaryDirectory(prefix="antigravity-native-test-", ignore_cleanup_errors=True)
@@ -59,6 +61,11 @@ def send(text):
     keys("Enter")
 
 
+def paste(text):
+    subprocess.run([*tmux, "load-buffer", "-"], input=text, text=True, check=True)
+    tm("paste-buffer", "-p", "-r", "-d", "-t", "smoke")
+
+
 settings = {"plugins": [str(here)]}
 if args.features:
     settings["plugins"].append(str(here / "fixtures/mock-parent"))
@@ -76,6 +83,20 @@ if args.selection:
         check=True,
     )
     subprocess.run(["git", "-C", str(directory), "worktree", "add", "-qb", "selection", str(worktree)], check=True)
+if args.upgrades:
+    extra_dir = project / "extra-workspace"
+    extra_dir.mkdir()
+    clean_log = project / "clean.log"
+    settings = {
+        "plugins": [{
+            "package": str(here),
+            "options": {
+                "mode": "accept-edits",
+                "additionalDirectories": [str(extra_dir)],
+                "systemPromptAppend": "OpenCode test append",
+            },
+        }],
+    }
 if args.full_access:
     settings = {
         "plugins": [{"package": str(here), "options": {"fullAccess": True}}],
@@ -101,6 +122,8 @@ env = {
     "XDG_DATA_HOME": str(project / "data"),
     "XDG_STATE_HOME": str(project / "state"),
 }
+if not any(value for name, value in vars(args).items() if name != "checkout"):
+    env["OPENCODE_CLI_CONFIG_CONTENT"] = json.dumps({"session": {"verbosity": "low"}})
 if not args.real_catalog:
     env["OPENCODE_ANTIGRAVITY_PATH"] = str(here / "fixtures/mock-agent.mjs")
 if args.fork:
@@ -108,6 +131,9 @@ if args.fork:
 if args.features:
     env["AGY_MOCK_FEATURES"] = "1"
     (project / "test-attachment.txt").write_text("Fixture attachment contents\n")
+if args.upgrades:
+    env["AGY_MOCK_UPGRADES"] = "1"
+    env["AGY_MOCK_CLEAN_LOG"] = str(clean_log)
 program = ["bun", "run", "--cwd", args.checkout, "dev"] if args.checkout else ["opencode"]
 command = ["env", *(f"{key}={value}" for key, value in env.items()), *program, "--standalone", str(directory)]
 tm("new-session", "-d", "-s", "smoke", "-x", "126", "-y", "39", shlex.join(command) + " || read -r _")
@@ -336,6 +362,87 @@ try:
         keys("C-c")
         send("Check the rewind")
         wait("Antigravity resumed with the rewound history")
+    elif args.upgrades:
+        # 1. Verify startup model-discovery session cleanup ran via agy conversations clean --yes
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and (not clean_log.exists() or not clean_log.read_text().strip()):
+            time.sleep(0.15)
+        assert clean_log.exists() and "test" in clean_log.read_text(), f"Expected discovery cleanup log, got {clean_log.read_text() if clean_log.exists() else 'missing'}"
+        # 2. Verify additionalDirectories, systemPromptAppend, and session_info_update native title fallback
+        send("Check native options")
+        wait("Native options verified")
+        wait("Native ACP Title")
+        # 3. Verify configured mode (accept-edits) and /agy-mode switching to auto
+        send("Check mode")
+        wait("Active ACP mode: accept-edits")
+        send("/agy-mode")
+        wait("Antigravity mode")
+        keys("-l", "Auto")
+        wait("Auto")
+        keys("Enter")
+        wait("Antigravity mode", present=False)
+        send("Check mode")
+        wait("Active ACP mode: auto")
+        # 4. Verify multi-hunk permission diff preview (both hunks visible)
+        send("Approve multi diff")
+        wait("alpha-new")
+        wait("beta-new")
+        keys("Escape")
+        wait("Mock edit denied")
+        # 5. Verify -32002 session recovery on active RPC
+        send("Trigger vanished session")
+        wait("Recovered after -32002")
+        # 6. Verify live step progress in footer and run_workflow in /agy-work
+        send("Run workflow steps")
+        wait("Workflow steps active")
+        wait("1/2 steps")
+        send("/agy-work")
+        wait("Run run_workflow")
+        keys("Escape")
+        wait("Antigravity work", present=False)
+        # 7. Verify URL-mode elicitation
+        send("Ask url mock")
+        wait("Authorize MCP server")
+        wait("https://example.invalid/oauth")
+        keys("Enter")
+        wait("URL elicitation accepted")
+        # 8. Verify /agy-usage (agy usage --json)
+        send("/agy-usage")
+        wait("Gemini Models")
+        wait("78%")
+        keys("Escape")
+        wait("Antigravity usage", present=False)
+        # 9. Verify /agy-auth status & SSH login hint
+        send("/agy-auth")
+        wait("Antigravity authentication")
+        keys("Enter")
+        wait("agy acp --login")
+        keys("Escape")
+        wait("Antigravity auth", present=False)
+        # 10. Verify /agy-cmd advertised Antigravity command forwarding
+        send("/agy-cmd")
+        wait("Antigravity commands & skills")
+        keys("-l", "boost")
+        wait("/boost")
+        keys("Enter")
+        wait("Optional arguments")
+        keys("-l", "check everything")
+        keys("Enter")
+        wait("Boost command ran: /boost check everything")
+        # 11. Verify native ACP session/fork on a full-session tip fork
+        send("/fork")
+        wait("Full session")
+        keys("Enter")
+        wait("Forked session")
+        send("Native fork prompt")
+        wait("Native ACP fork succeeded")
+        # 12. Verify /agy-attach (session/list + session/resume)
+        send("/agy-attach")
+        wait("Old chat")
+        keys("Enter")
+        wait("Attach Antigravity conversation", present=False)
+        send("Check attached session")
+        wait("Attached session 'old' answered")
     elif args.fork:
         send("Fork source first")
         wait("Mock reply: Fork source first")
@@ -354,6 +461,10 @@ try:
     elif not args.real_catalog and not args.subagent:
         send("Hello native")
         wait("Mock reply: Hello native")
+        if not args.full_access:
+            send("Check activity summary")
+            wait("Activity summary fixture complete")
+            wait("1 command, 1 thought, 2 reads, 2 tools")
         send("Approve mock")
         if args.full_access:
             wait("Mock edit approved without prompting")
@@ -365,8 +476,18 @@ try:
             wait("Edit mock.txt")
             keys("Escape")
             wait("Mock edit denied")
-            send("Second message")
-            wait("Mock reply: Second message")
+            paste("Pasted first line\nPasted second line\nPasted third line")
+            wait("[Pasted ~3 lines]")
+            keys("Enter")
+            wait("All pasted lines reached Antigravity")
+            image = project / "paste-fixture.png"
+            image.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+            ))
+            paste(str(image))
+            wait("[Image 1]")
+            keys("Enter")
+            wait("Pasted image reached Antigravity")
             send("/models")
             wait("Search models")
             keys("-l", "Third-party model")

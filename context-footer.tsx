@@ -1,5 +1,6 @@
 import type { Plugin } from "@opencode/plugin/tui"
-import { createMemo, Show } from "solid-js"
+import { createMemo, createSignal, Show } from "solid-js"
+import { Antigravity, type Work } from "./rpc"
 import { contextUsageKey, readContextUsage, type ContextUsage } from "./turn-metadata"
 
 // Match OpenCode's prompt footer format for the context counts reported by ACP.
@@ -12,7 +13,28 @@ function formatContextUsage({ used, size }: ContextUsage) {
   return `${tokens} (${Math.round((used / size) * 100)}%)`
 }
 
+const finishedStatuses = new Set(["done", "completed", "skipped", "failed"])
+
+function formatSteps(steps: Work[] | undefined) {
+  if (!steps?.length) return
+  if (steps.every((step) => finishedStatuses.has(step.status))) return
+  const done = steps.filter((step) => step.status === "done" || step.status === "completed").length
+  const failed = steps.filter((step) => step.status === "failed").length
+  const current = steps.find((step) => step.status === "in_progress")
+  const title = current?.title
+    ? current.title.length > 28 ? `${current.title.slice(0, 27).trimEnd()}…` : current.title
+    : undefined
+  return `${done}/${steps.length} steps${failed ? ` (${failed} failed)` : ""}${title ? ` · ${title}` : ""}`
+}
+
 export function registerContextFooter(ctx: Plugin.Context, providerID: string) {
+  const [stepsBySession, setStepsBySession] = createSignal<Record<string, Work[]>>({})
+  const offSteps = ctx.client.rpc(Antigravity).events.on("steps", (event) => {
+    const data = event.data as { sessionID?: string; steps?: Work[] }
+    if (!data?.sessionID || !Array.isArray(data.steps)) return
+    setStepsBySession((prev) => ({ ...prev, [data.sessionID!]: data.steps! }))
+  })
+
   ctx.ui.slot({
     append: "prompt.footer.status",
     render: (props) => {
@@ -20,6 +42,8 @@ export function registerContextFooter(ctx: Plugin.Context, providerID: string) {
         if (!props.sessionID || props.mode !== "normal" || !props.showDetails) return
         const selected = ctx.ui.model.current()
         if (selected?.providerID !== providerID) return
+        const stepLabel = formatSteps(stepsBySession()[props.sessionID])
+        let contextLabel: string | undefined
         const messages = ctx.data.session.message.list(props.sessionID)
         const boundary = ctx.data.session.get(props.sessionID)?.revert?.messageID
         const end = boundary ? messages.findIndex((message) => message.id === boundary) : messages.length
@@ -30,9 +54,13 @@ export function registerContextFooter(ctx: Plugin.Context, providerID: string) {
           if (!compacted && (message.type !== "assistant" || message.time.completed === undefined)) continue
           if (message.model?.providerID !== providerID || message.model.id !== selected.modelID) break
           const usage = readContextUsage(message.native?.[contextUsageKey])
-          if (usage) return formatContextUsage(usage)
+          if (usage) {
+            contextLabel = formatContextUsage(usage)
+            break
+          }
           if (compacted) break
         }
+        return [stepLabel, contextLabel].filter(Boolean).join(" · ") || undefined
       })
       return (
         <Show when={label()}>
@@ -41,4 +69,6 @@ export function registerContextFooter(ctx: Plugin.Context, providerID: string) {
       )
     },
   })
+
+  return () => offSteps()
 }

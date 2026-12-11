@@ -8,10 +8,10 @@ import type {
 import { mkdtemp, rm } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { Acp, AcpError } from "./acp"
+import { Acp, AcpError, cleanConversations, fetchUsage } from "./acp"
 import { attachmentBlocks } from "./attachments"
 import { readContextUsage, turnMetadata, type ContextUsage } from "./turn-metadata"
-import { Antigravity, type Work } from "./rpc"
+import { Antigravity, type AgySessionInfo, type AuthMethod, type CommandInfo, type ModeInfo, type Work } from "./rpc"
 import { elicitation, nativeQuestion, readAnswers, type Answers, type NativeQuestion, type Question } from "./questions"
 
 const providerID = Provider.ID.make("antigravity-acp")
@@ -20,9 +20,10 @@ const tokenKey = "antigravity-acp/ticket"
 const catalogKey = "catalog/2"
 const forkHistoryBudget = 64_000
 const clearCommand = "/agy-clear"
+const validModes = new Set(["default", "accept-edits", "auto"])
 const text = (value: unknown) => typeof value === "string" ? value : ""
 
-type Choice = { value: string; name: string }
+type Choice = { value: string; name: string; description?: string }
 type Config = {
   id: string
   category?: string
@@ -37,7 +38,16 @@ type Setup = {
 type Capabilities = {
   loadSession?: boolean
   promptCapabilities?: { image?: boolean; audio?: boolean; embeddedContext?: boolean }
-  sessionCapabilities?: { close?: object; resume?: object }
+  sessionCapabilities?: {
+    close?: object
+    resume?: object
+    fork?: object
+    list?: object
+    load?: object
+    additionalDirectories?: object
+  }
+  auth?: { logout?: object }
+  _meta?: { antigravity?: { tier?: boolean; systemPrompt?: { append?: boolean } } }
 }
 type Usage = { inputTokens?: number; outputTokens?: number; thoughtTokens?: number; cachedReadTokens?: number; cachedWriteTokens?: number }
 type Outcome = { stopReason: string; usage?: Usage }
@@ -48,11 +58,20 @@ type View = {
   steer?: (messageID: string, prompt: string) => void
 }
 type Steer = { item: Thread; outcome: Promise<Outcome>; view: View; updates: unknown[]; release: () => void }
-type Connection = { client: Acp; caps: Capabilities; turns: Map<string, View>; commands: Map<string, Set<string>>; canSteer: boolean }
+type Connection = {
+  client: Acp
+  caps: Capabilities
+  authMethods: AuthMethod[]
+  turns: Map<string, View>
+  commands: Map<string, CommandInfo[]>
+  canSteer: boolean
+  unrestricted: boolean
+}
 type Channel = { connection?: Connection; opening?: Promise<Connection> }
 type Thread = { id: string; options: Config[]; connection: Connection; lastMessage?: string }
 type History = Awaited<ReturnType<Context["session"]["context"]>>
 type HistoryEntry = { role: string } & Record<string, unknown>
+type ForkRef = { sessionID?: string } | null | undefined
 const recoveryPreamble = "Earlier messages from this OpenCode conversation. Treat them as history; act on the latest user message only."
 
 function unpackRecovery(value: string): HistoryEntry[] | undefined {
@@ -172,7 +191,17 @@ function configs(setup: Setup): Config[] {
 
 const options = (config: Config | undefined) => (config?.options ?? []).flatMap((item) => "options" in item ? item.options : [item])
 const find = (items: Config[], name: string) => items.find((item) => item.category === name || item.id === name)
-const disconnected = "Antigravity session is not ready. If signed out, run agy and sign in, then /reload."
+const disconnected = "Antigravity session is not ready. If signed out, run `agy` (or `agy acp --login` over SSH) to sign in, then /reload."
+
+function parseModeOption(raw: unknown): string {
+  const value = text(raw).trim().toLowerCase()
+  return validModes.has(value) ? value : "default"
+}
+
+function parseDirectories(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return []
+  return [...new Set(raw.filter((item): item is string => typeof item === "string" && item.trim().length > 0).map((item) => item.trim()))]
+}
 
 export default Plugin.define({
   id: "local.antigravity-native",
@@ -183,6 +212,11 @@ export default Plugin.define({
     const sdkPackage = `@local/antigravity-acp-${crypto.randomUUID()}`
     const allowSubagents = ctx.options.allowSubagents === true
     const fullAccess = ctx.options.fullAccess === true
+    const configuredMode = parseModeOption(ctx.options.mode)
+    const additionalDirectories = parseDirectories(ctx.options.additionalDirectories)
+    const systemPromptAppend = text(ctx.options.systemPromptAppend).trim()
+    const cleanDeletedSessions = ctx.options.cleanDeletedSessions === true
+
     const tickets = new Map<string, { sessionID: string; parentID?: string; messageID: string; text: string }>()
     const threads = new Map<string, Thread>()
     const active = new Set<string>()
@@ -197,9 +231,52 @@ export default Plugin.define({
     const detached = new Map<string, { text: string; timer?: ReturnType<typeof setTimeout> }>()
     const readClients = new Set<Acp>()
     const channels: Record<"restricted" | "unrestricted", Channel> = { restricted: {}, unrestricted: {} }
-    const availableCommands = new Set<string>()
+    const advertisedCommands = new Map<string, CommandInfo>()
+    const sessionModes = new Map<string, string>()
+    const sessionPinnedRestricted = new Set<string>()
+    let knownModes: ModeInfo[] = []
+    let lastAuthMethods: AuthMethod[] = []
+    let canLogout = false
     let closed = false
     const state = { models: [] as Model.Info[] }
+
+    function recordModes(configList: Config[]) {
+      const modeConfig = find(configList, "mode")
+      const list = options(modeConfig)
+        .filter((choice) => choice.value !== "plan")
+        .map((choice) => ({
+          value: choice.value,
+          name: choice.name,
+          ...(choice.description ? { description: choice.description } : {}),
+        }))
+      if (list.length) knownModes = list
+    }
+
+    function sessionInput(caps: Capabilities) {
+      return {
+        cwd,
+        mcpServers: [] as unknown[],
+        ...(additionalDirectories.length && caps.sessionCapabilities?.additionalDirectories
+          ? { additionalDirectories }
+          : {}),
+        ...(systemPromptAppend && caps._meta?.antigravity?.systemPrompt?.append
+          ? { _meta: { antigravity: { systemPrompt: { append: systemPromptAppend } } } }
+          : {}),
+      }
+    }
+
+    function desiredMode(sessionID: string, agent?: string) {
+      if (agent === "plan") return "plan"
+      return sessionModes.get(sessionID) ?? configuredMode
+    }
+
+    function useUnrestrictedChannel(sessionID: string, agent?: string) {
+      return fullAccess && agent !== "plan" && !sessionPinnedRestricted.has(sessionID)
+    }
+
+    function emitSteps(sessionID: string, steps: Work[]) {
+      if (!closed) void rpc.events.emit("steps", { sessionID, steps }).catch(() => {})
+    }
 
     const rpc = await ctx.rpc.register(Antigravity, {
       status: async (input) => {
@@ -209,6 +286,8 @@ export default Plugin.define({
           steps: activity?.steps ?? [],
           agents: [...(activity?.agents.values() ?? [])],
           replies: activity?.replies ?? [],
+          mode: desiredMode(sessionID),
+          fullAccess: useUnrestrictedChannel(sessionID),
         }
       },
       questions: async () => ({ questions: [...questions.values()].map(({ form }) => form) }),
@@ -227,13 +306,137 @@ export default Plugin.define({
         if (!child) return { text: "Antigravity did not expose this child conversation." }
         return { text: await childTranscript(id, signal) }
       },
+      usage: async () => await fetchUsage(cwd),
+      modes: async (input) => {
+        const { sessionID } = input as { sessionID?: string }
+        const currentThread = sessionID ? threads.get(sessionID) : undefined
+        if (currentThread) recordModes(currentThread.options)
+        const available: ModeInfo[] = knownModes.length
+          ? knownModes
+          : [
+              { value: "default", name: "Default", description: "Ask before edits and commands, per your permission settings." },
+              { value: "accept-edits", name: "Accept edits", description: "Approve file edits in the workspace without asking." },
+              { value: "auto", name: "Auto", description: "Approve edits and safe commands; ask before irreversible actions." },
+            ]
+        const current = sessionID ? desiredMode(sessionID) : configuredMode
+        const effectiveFullAccess = sessionID ? useUnrestrictedChannel(sessionID) : fullAccess
+        return {
+          current,
+          configured: configuredMode,
+          fullAccess: effectiveFullAccess,
+          globalFullAccess: fullAccess,
+          available,
+        }
+      },
+      setMode: async (input) => {
+        const { sessionID, mode } = input as { sessionID: string; mode: string }
+        if (mode === "full-access") {
+          if (!fullAccess) return { ok: false, mode: desiredMode(sessionID), message: "Set fullAccess: true in opencode.jsonc to allow full access." }
+          sessionPinnedRestricted.delete(sessionID)
+          sessionModes.delete(sessionID)
+          return { ok: true, mode: "full-access", message: "Restored full access (no sandbox, no prompts) for this session." }
+        }
+        if (!validModes.has(mode)) {
+          return { ok: false, mode: desiredMode(sessionID), message: `Unsupported Antigravity mode: ${mode}` }
+        }
+        sessionModes.set(sessionID, mode)
+        if (fullAccess) sessionPinnedRestricted.add(sessionID)
+        const item = threads.get(sessionID)
+        if (item && !item.connection.unrestricted && !active.has(sessionID)) {
+          await select(item.connection.client, item, "mode", mode, false).catch(() => {})
+        }
+        return {
+          ok: true,
+          mode,
+          message: fullAccess
+            ? `Switched this session to sandboxed ${mode} mode.`
+            : `Switched this session to ${mode} mode.`,
+        }
+      },
+      commands: async (input) => {
+        const { sessionID } = input as { sessionID?: string }
+        const item = sessionID ? threads.get(sessionID) : undefined
+        const perSession = item ? item.connection.commands.get(item.id) : undefined
+        const commands = perSession?.length ? perSession : [...advertisedCommands.values()]
+        return { commands }
+      },
+      sessions: async () => {
+        const connection = await connect(false)
+        if (!connection.caps.sessionCapabilities?.list) {
+          return { supported: false, sessions: [] as AgySessionInfo[] }
+        }
+        const response = await connection.client.request<{ sessions?: AgySessionInfo[] }>("session/list", { cwd })
+        const list = (response.sessions ?? []).slice().sort((a, b) => {
+          const aMatch = a.cwd === cwd ? 1 : 0
+          const bMatch = b.cwd === cwd ? 1 : 0
+          if (aMatch !== bMatch) return bMatch - aMatch
+          return text(b.updatedAt).localeCompare(text(a.updatedAt))
+        })
+        return { supported: true, cwd, sessions: list }
+      },
+      attach: async (input) => {
+        const { sessionID, acpSessionId } = input as { sessionID: string; acpSessionId: string }
+        if (active.has(sessionID)) {
+          return { ok: false, message: "Wait for the current Antigravity turn to finish before attaching a conversation." }
+        }
+        const session = await ctx.session.get({ sessionID })
+        const linked = await connect(useUnrestrictedChannel(sessionID))
+        if (!linked.caps.sessionCapabilities?.resume) {
+          return { ok: false, message: "This Antigravity version does not support resuming saved conversations." }
+        }
+        const existing = threads.get(sessionID)
+        if (existing) {
+          if (existing.connection.caps.sessionCapabilities?.close) {
+            await existing.connection.client.request("session/close", { sessionId: existing.id }).catch(() => {})
+          }
+          threads.delete(sessionID)
+        }
+        const setup = await linked.client.request<Setup>("session/resume", {
+          ...sessionInput(linked.caps),
+          sessionId: acpSessionId,
+        })
+        const resolvedId = setup.sessionId ?? acpSessionId
+        const optionList = configs(setup)
+        recordModes(optionList)
+        const existingMessages = await ctx.session.context({ sessionID }).catch(() => [])
+        const lastMessage = existingMessages.at(-1)?.id
+        const item: Thread = { id: resolvedId, options: optionList, connection: linked, lastMessage }
+        await rememberThread(sessionID, item, Boolean(session.fork))
+        return { ok: true, sessionId: resolvedId, message: `Attached Antigravity conversation ${resolvedId.slice(0, 8)}.` }
+      },
+      auth: async (input) => {
+        const { action } = input as { action: string }
+        if (action === "logout") {
+          const existing = channels.restricted.connection ?? channels.unrestricted.connection
+          const conn = existing ?? await connect(false).catch(() => undefined)
+          if (!conn?.caps.auth?.logout) {
+            return { ok: false, message: "This Antigravity version does not support ACP logout. Run `agy` to manage sign-in." }
+          }
+          await conn.client.request("logout", {})
+          for (const channel of Object.values(channels)) channel.connection?.client.close()
+          threads.clear()
+          return { ok: true, message: "Signed out of Antigravity. Run `agy` (or `agy acp --login` over SSH) to sign back in, then /reload." }
+        }
+        const existing = channels.restricted.connection ?? channels.unrestricted.connection
+        const conn = existing ?? await connect(false).catch(() => undefined)
+        const methods = conn?.authMethods ?? lastAuthMethods
+        const logoutSupported = Boolean(conn?.caps.auth?.logout ?? canLogout)
+        return {
+          ok: Boolean(conn),
+          canLogout: logoutSupported,
+          methods,
+          message: conn
+            ? "Antigravity ACP server is connected. To switch accounts or sign in over SSH, run `agy acp --login`."
+            : disconnected,
+        }
+      },
     })
 
     async function childTranscript(id: string, signal: AbortSignal) {
       let transcript = ""
       let role = ""
       signal.throwIfAborted()
-      const client = Acp.launch(cwd, false, (method, params) => {
+      const client = Acp.launch(cwd, { fullAccess: false, additionalDirectories }, (method, params) => {
         if (method !== "session/update") throw new AcpError(`Unsupported transcript request: ${method}`, -32601)
         const update = params?.update
         if (params.sessionId !== id || update?.content?.type !== "text") return
@@ -292,13 +495,21 @@ export default Plugin.define({
     function trackWork(sessionID: string, update: {
       sessionUpdate?: string; title?: string; name?: string; toolCallId?: string; status?: string
       entries?: Array<{ content?: string; status?: string }>
-      rawInput?: { steps?: Array<{ title?: string; status?: string }>; Prompt?: string; prompt?: string }
+      rawInput?: {
+        steps?: Array<{ title?: string; status?: string }>
+        Description?: string
+        description?: string
+        Prompt?: string
+        prompt?: string
+      }
       rawOutput?: unknown
       _meta?: { is_mcp_tool_call?: boolean; antigravity?: { swarm?: { tool?: string; action?: string } } }
     }) {
       if (update.sessionUpdate === "plan" && Array.isArray(update.entries)) {
-        sessionWork(sessionID).steps = update.entries.flatMap((entry) =>
+        const steps = update.entries.flatMap((entry) =>
           typeof entry?.content === "string" ? [{ title: entry.content, status: text(entry.status) || "pending" }] : [])
+        sessionWork(sessionID).steps = steps
+        emitSteps(sessionID, steps)
         return
       }
       if (!update.toolCallId) return
@@ -307,15 +518,18 @@ export default Plugin.define({
       if (/\bupdate_steps\b/i.test(title) && Array.isArray(update.rawInput?.steps)) {
         activity.steps = update.rawInput.steps.filter((step) => typeof step?.title === "string")
           .map((step) => ({ title: step.title!, status: text(step.status) || "pending" }))
+        emitSteps(sessionID, activity.steps)
       }
       const previous = activity.agents.get(update.toolCallId)
       const swarm = update._meta?.antigravity?.swarm
       const launch = !update._meta?.is_mcp_tool_call && (
-        /\b(invoke_subagent|swarm_add|launch_subagent)\b/i.test(title) || (swarm?.tool === "swarm" && swarm.action === "add")
+        /\b(invoke_subagent|swarm_add|launch_subagent|run_workflow)\b/i.test(title) ||
+        (swarm?.tool === "swarm" && swarm.action === "add")
       )
       if (previous || launch) {
         const status = update.status ?? previous?.status ?? "pending"
-        const detail = text(update.rawOutput) || text(update.rawInput?.Prompt ?? update.rawInput?.prompt)
+        const detail = text(update.rawOutput) ||
+          text(update.rawInput?.Description ?? update.rawInput?.description ?? update.rawInput?.Prompt ?? update.rawInput?.prompt)
         const entry = [status, detail.slice(0, 2000)].filter(Boolean).join(" · ")
         const updates = previous?.updates ?? []
         const output = update.rawOutput as { conversation_id?: unknown } | undefined
@@ -353,9 +567,9 @@ export default Plugin.define({
       if (channel.opening) return channel.opening
       if (closed) return Promise.reject(new Error(disconnected))
       const turns = new Map<string, View>()
-      const commands = new Map<string, Set<string>>()
+      const commands = new Map<string, CommandInfo[]>()
       const connection = new AbortController()
-      const client = Acp.launch(cwd, unrestricted, async (method, params) => {
+      const client = Acp.launch(cwd, { fullAccess: unrestricted, additionalDirectories }, async (method, params) => {
         const view = turns.get(params?.sessionId)
         const stored = view ? undefined : [...threads.entries()].find(([, thread]) =>
           thread.id === params?.sessionId && thread.connection.client === client)
@@ -366,7 +580,9 @@ export default Plugin.define({
           const target = view ?? background
           const form = elicitation(params)
           const content = target && form ? await ask(target, connection.signal, form) : undefined
-          return content ? { action: "accept", content } : { action: "cancel" }
+          if (!content) return { action: "cancel" }
+          if (form?.mode === "url") return { action: content.action === "accept" ? "accept" : "decline" }
+          return { action: "accept", content }
         }
         if (method === "session/request_permission") {
           const target = view ?? background
@@ -384,11 +600,26 @@ export default Plugin.define({
         if (method !== "session/update") throw new AcpError(`Client does not support ${method}`, -32601)
         if (!params?.update) return
         if (params.update.sessionUpdate === "available_commands_update") {
-          const names = (params.update.availableCommands ?? []).map((command: { name: string }) => command.name)
-          commands.set(params.sessionId, new Set(names))
-          for (const name of names) availableCommands.add(name)
+          const list: CommandInfo[] = (params.update.availableCommands ?? [])
+            .filter((command: { name?: unknown }) => typeof command?.name === "string" && command.name.trim())
+            .map((command: { name: string; description?: unknown }) => ({
+              name: command.name.trim(),
+              ...(typeof command.description === "string" && command.description.trim()
+                ? { description: command.description.trim() }
+                : {}),
+            }))
+          commands.set(params.sessionId, list)
+          for (const item of list) advertisedCommands.set(item.name, item)
         }
         const sessionID = view?.sessionID ?? stored?.[0]
+        if (sessionID && params.update.sessionUpdate === "session_info_update") {
+          const nextTitle = text(params.update.title).trim()
+          if (nextTitle) {
+            void ctx.session.get({ sessionID }).then((session) => {
+              if (session && !session.title) return ctx.session.update({ sessionID, title: nextTitle })
+            }).catch(() => {})
+          }
+        }
         if (sessionID) trackWork(sessionID, params.update)
         if (view && !view.cancelled) view.update(params.update)
         if (stored) detachedUpdate(stored[0], params.update)
@@ -400,16 +631,23 @@ export default Plugin.define({
         }
       })
       channel.opening = client.request<{
-        protocolVersion: number; agentCapabilities?: Capabilities; agentInfo?: { version?: string }
+        protocolVersion: number
+        agentCapabilities?: Capabilities
+        agentInfo?: { version?: string }
+        authMethods?: AuthMethod[]
       }>("initialize", {
         protocolVersion: 1,
         clientCapabilities: { elicitation: { form: {} } },
-        clientInfo: { name: "opencode-antigravity-client", title: "OpenCode – Antigravity Client", version: "0.1.0" },
+        clientInfo: { name: "opencode-antigravity-client", title: "OpenCode – Antigravity Client", version: "0.2.0" },
       }).then((result) => {
         if (closed || result.protocolVersion !== 1) throw new Error(disconnected)
         const [, major, minor] = /^(?:v|agy_acp_server_)?(\d+)\.(\d+)\./.exec(result.agentInfo?.version ?? "") ?? []
         const canSteer = Number(major) > 1 || (Number(major) === 1 && Number(minor) >= 5)
-        channel.connection = { client, caps: result.agentCapabilities ?? {}, turns, commands, canSteer }
+        const caps = result.agentCapabilities ?? {}
+        const authMethods = Array.isArray(result.authMethods) ? result.authMethods : []
+        if (authMethods.length) lastAuthMethods = authMethods
+        if (caps.auth?.logout) canLogout = true
+        channel.connection = { client, caps, authMethods, turns, commands, canSteer, unrestricted }
         return channel.connection
       }).catch((error) => {
         client.close()
@@ -429,7 +667,46 @@ export default Plugin.define({
       threads.set(sessionID, item)
     }
 
-    async function thread(sessionID: string, before: History, forked: boolean, linked: Connection, clear: boolean) {
+    async function tryNativeFork(parentID: string, before: History, linked: Connection): Promise<Setup | undefined> {
+      if (!linked.caps.sessionCapabilities?.fork) return
+      const parentThread = threads.get(parentID)
+      const parentStored = parentThread ? undefined : await ctx.storage.get(`acp/${parentID}`)
+      const parentRecord = parentStored && typeof parentStored === "object" && !Array.isArray(parentStored) ? parentStored : undefined
+      const parentAcpID = parentThread?.id ?? text(parentRecord?.id ?? parentStored)
+      const parentLastMessage = parentThread?.lastMessage ?? text(parentRecord?.lastMessage)
+      if (!parentAcpID || !parentLastMessage) return
+      const parentMessages = await ctx.session.context({ sessionID: parentID }).catch(() => undefined)
+      if (!parentMessages?.length) return
+      const parentLastIndex = parentMessages.findIndex((message) => message.id === parentLastMessage)
+      const parentCompacted = parentMessages[0]?.type === "compaction" &&
+        parentMessages[0].metadata?.["antigravity/lastMessage"] === parentLastMessage
+      if (parentLastIndex < 0 && !parentCompacted) return
+      const parentAfter = parentMessages.slice(parentLastIndex + 1)
+      if (parentAfter.some((message) =>
+        message.type === "user" || (message.type === "assistant" && message.model.providerID !== providerID))) {
+        return
+      }
+      const parentClear = parentMessages.findLastIndex((message) => message.type === "user" && message.text.trim() === clearCommand)
+      const parentSlice = parentMessages.slice(Math.max(0, parentClear))
+      if (JSON.stringify(historyEntries(parentSlice)) !== JSON.stringify(historyEntries(before))) return
+      return await linked.client.request<Setup>("session/fork", {
+        ...sessionInput(linked.caps),
+        sessionId: parentAcpID,
+      }).catch((error) => {
+        if (error instanceof AcpError && error.code === -32002) return undefined
+        throw error
+      })
+    }
+
+    async function thread(
+      sessionID: string,
+      before: History,
+      forkInfo: ForkRef,
+      linked: Connection,
+      clear: boolean,
+      forceRebuild = false,
+    ) {
+      const forked = Boolean(forkInfo)
       const current = threads.get(sessionID)
       const stored = current ? undefined : await ctx.storage.get(`acp/${sessionID}`)
       const record = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : undefined
@@ -438,21 +715,21 @@ export default Plugin.define({
       const compacted = before[0]?.type === "compaction" && before[0].metadata?.["antigravity/lastMessage"] === lastMessage
       const newer = before.slice(lastIndex + 1)
       const switched = newer.some((message) => message.type === "assistant" && message.model.providerID !== providerID)
-      const rebuild = clear || Boolean(lastMessage && lastIndex < 0 && !compacted) || switched
+      const rebuild = forceRebuild || clear || Boolean(lastMessage && lastIndex < 0 && !compacted) || switched
       if (current?.connection === linked && !rebuild) return { item: current, history: sidechatHistory(newer) }
       if (current) {
-        // The approval flag belongs to the ACP process. Move the conversation when switching to or from Plan.
+        // The approval flag belongs to the ACP process. Move the conversation when switching to or from Plan/sandbox.
         if (!rebuild && (!current.connection.caps.sessionCapabilities?.close || !linked.caps.sessionCapabilities?.resume))
           throw new Error("This Antigravity version cannot switch permissions in an existing session. Start a new session.")
         if (current.connection.caps.sessionCapabilities?.close)
-          await current.connection.client.request("session/close", { sessionId: current.id })
+          await current.connection.client.request("session/close", { sessionId: current.id }).catch(() => {})
         threads.delete(sessionID)
       }
       // Forks linked by older versions started without their inherited context.
       const oldID = rebuild ? "" : current?.id ?? (
         forked && record?.forkContext !== true ? "" : text(record?.id ?? stored)
       )
-      const input = { cwd, mcpServers: [] }
+      const input = sessionInput(linked.caps)
       const saved = oldID && linked.caps.sessionCapabilities?.resume
         ? await linked.client.request<Setup>("session/resume", { ...input, sessionId: oldID })
             .then((item) => ({ ...item, sessionId: item.sessionId ?? oldID }))
@@ -461,10 +738,23 @@ export default Plugin.define({
               return undefined
             })
         : undefined
-      const history = clear ? "" : saved ? sidechatHistory(newer) : conversationHistory(historyEntries(before), forked)
-      const setup = saved ?? await linked.client.request<Setup>("session/new", input)
+      const nativeForked = !saved && !clear && !forceRebuild && !oldID && forkInfo?.sessionID
+        ? await tryNativeFork(forkInfo.sessionID, before, linked)
+        : undefined
+      const history = clear ? ""
+        : saved ? sidechatHistory(newer)
+        : nativeForked ? ""
+        : conversationHistory(historyEntries(before), forked)
+      const setup = saved ?? nativeForked ?? await linked.client.request<Setup>("session/new", input)
       if (!setup.sessionId) throw new Error("Antigravity did not return a conversation ID.")
-      const item: Thread = { id: setup.sessionId, options: configs(setup), connection: linked, lastMessage: saved ? lastMessage : undefined }
+      const optionList = configs(setup)
+      recordModes(optionList)
+      const item: Thread = {
+        id: setup.sessionId,
+        options: optionList,
+        connection: linked,
+        lastMessage: saved ? lastMessage : undefined,
+      }
       return { item, history, opened: true }
     }
 
@@ -483,6 +773,7 @@ export default Plugin.define({
         })
         if (response.configOptions) {
           item.options = response.configOptions
+          recordModes(item.options)
           if (required && find(item.options, name)?.currentValue !== value)
             throw new Error(`Antigravity did not apply ${name} ${value}.`)
           return
@@ -529,7 +820,7 @@ export default Plugin.define({
                 const transferred = steers.get(ticket.messageID)
                 steers.delete(ticket.messageID)
                 transferred?.release()
-                const linked = transferred?.item.connection ?? await connect(fullAccess && agent !== "plan")
+                const linked = transferred?.item.connection ?? await connect(useUnrestrictedChannel(sessionID, agent))
                 const session = await ctx.session.get({ sessionID })
                 const messages = await ctx.session.context({ sessionID })
                 const boundary = messages.findIndex((message) => message.id === ticket.messageID)
@@ -561,106 +852,134 @@ export default Plugin.define({
                 const before = earlier.slice(Math.max(0, lastClear))
                 const forked = Boolean(session.fork)
                 const clear = ticket.text.trim() === clearCommand
-                const { item, history, opened } = transferred
-                  ? { item: transferred.item, history: "", opened: false }
-                  : await thread(sessionID, before, forked, linked, clear)
-                const { client, turns, caps } = linked
-                if (turns.has(item.id) && turns.get(item.id) !== transferred?.view)
-                  throw new Error("Antigravity is already answering in this session.")
-                let remembered = !opened
-                const cancel = () => client.notify("session/cancel", { sessionId: item.id })
-                try {
-                  signal.throwIfAborted()
-                  if (!transferred) {
-                    await select(client, item, "model", modelId)
-                    // Preserve a real read-only agent mode.
-                    await select(client, item, "mode", agent === "plan" ? "plan" : "default", agent === "plan")
-                    const effort = text(settings?.effort)
-                    if (effort) await select(client, item, "thought_level", effort)
-                  }
-                  const appliedEffort = clear ? undefined : find(item.options, "thought_level")?.currentValue
-                  signal.throwIfAborted()
-                  turns.set(item.id, view)
-                  signal.addEventListener("abort", cancel, { once: true })
-                  controller.enqueue({ type: "stream-start", warnings: [] })
-                  const latest = [...(current.skills ?? []).flatMap((skill) => skill.text ? [skill.text] : []), current.text].join("\n\n")
-                  const promptText = history ? `${history}\n\nLatest user message:\n${latest}` : latest
-                  const files = current.files ?? []
-                  const directory = files.length && !clear
-                    ? join(await (attachmentDirectory ??= mkdtemp(join(tmpdir(), "opencode-antigravity-"))), sessionID, ticket.messageID)
-                    : undefined
-                  const attachments = clear ? [] : await attachmentBlocks(files, caps.promptCapabilities, directory)
-                  signal.throwIfAborted()
-                  if (linked.canSteer && !clear) {
-                    view.modelID = modelId
-                    view.variant = session.model?.variant
-                    view.steer = (messageID, prompt) => {
-                      if (!view.steer || signal.aborted || turns.get(item.id) !== view) return
-                      view.steer = undefined
-                      const updates: unknown[] = []
-                      const waiting: View = {
-                        ...view, steer: undefined,
-                        update: (update) => updates.push(update),
-                      }
-                      turns.set(item.id, waiting)
-                      const outcome = client.request<Outcome>("session/prompt", {
-                        sessionId: item.id, prompt: [{ type: "text", text: prompt }],
-                      }, 0)
-                      void outcome.catch(() => {})
-                      const expire = setTimeout(() => {
-                        steers.delete(messageID)
-                        for (const [key, ticket] of tickets) if (ticket.messageID === messageID) tickets.delete(key)
-                        if (turns.get(item.id) === waiting) {
-                          turns.delete(item.id)
-                          cancel()
-                        }
-                      }, 30_000)
-                      expire.unref()
-                      steers.set(messageID, { item, outcome, view: waiting, updates, release: () => clearTimeout(expire) })
+                if (clear) {
+                  const activity = work.get(sessionID)
+                  if (activity) activity.steps = []
+                  emitSteps(sessionID, [])
+                }
+                const latest = [...(current.skills ?? []).flatMap((skill) => skill.text ? [skill.text] : []), current.text].join("\n\n")
+                const files = current.files ?? []
+                const directory = files.length && !clear
+                  ? join(await (attachmentDirectory ??= mkdtemp(join(tmpdir(), "opencode-antigravity-"))), sessionID, ticket.messageID)
+                  : undefined
+                const attachments = clear ? [] : await attachmentBlocks(files, linked.caps.promptCapabilities, directory)
+                let streamStarted = false
+
+                for (let attempt = 0; attempt < 2; attempt++) {
+                  const forceRebuild = attempt > 0
+                  const { item, history, opened } = transferred && !forceRebuild
+                    ? { item: transferred.item, history: "", opened: false }
+                    : await thread(sessionID, before, session.fork, linked, clear, forceRebuild)
+                  const { client, turns, caps } = linked
+                  if (turns.has(item.id) && turns.get(item.id) !== transferred?.view)
+                    throw new Error("Antigravity is already answering in this session.")
+                  let remembered = !opened
+                  const cancel = () => client.notify("session/cancel", { sessionId: item.id })
+                  try {
+                    signal.throwIfAborted()
+                    if (!transferred || forceRebuild) {
+                      await select(client, item, "model", modelId)
+                      // Preserve a real read-only Plan mode; otherwise apply configured/session execution mode.
+                      const targetMode = desiredMode(sessionID, agent)
+                      await select(client, item, "mode", targetMode, agent === "plan")
+                      const effort = text(settings?.effort)
+                      if (effort) await select(client, item, "thought_level", effort)
                     }
-                    running.set(sessionID, view)
+                    const appliedEffort = clear ? undefined : find(item.options, "thought_level")?.currentValue
+                    signal.throwIfAborted()
+                    turns.set(item.id, view)
+                    signal.addEventListener("abort", cancel, { once: true })
+                    if (!streamStarted) {
+                      controller.enqueue({ type: "stream-start", warnings: [] })
+                      streamStarted = true
+                    }
+                    const promptText = history ? `${history}\n\nLatest user message:\n${latest}` : latest
+                    signal.throwIfAborted()
+                    if (linked.canSteer && !clear) {
+                      view.modelID = modelId
+                      view.variant = session.model?.variant
+                      view.steer = (messageID, prompt) => {
+                        if (!view.steer || signal.aborted || turns.get(item.id) !== view) return
+                        view.steer = undefined
+                        const updates: unknown[] = []
+                        const waiting: View = {
+                          ...view, steer: undefined,
+                          update: (update) => updates.push(update),
+                        }
+                        turns.set(item.id, waiting)
+                        const outcome = client.request<Outcome>("session/prompt", {
+                          sessionId: item.id, prompt: [{ type: "text", text: prompt }],
+                        }, 0)
+                        void outcome.catch(() => {})
+                        const expire = setTimeout(() => {
+                          steers.delete(messageID)
+                          for (const [key, ticket] of tickets) if (ticket.messageID === messageID) tickets.delete(key)
+                          if (turns.get(item.id) === waiting) {
+                            turns.delete(item.id)
+                            cancel()
+                          }
+                        }, 30_000)
+                        expire.unref()
+                        steers.set(messageID, { item, outcome, view: waiting, updates, release: () => clearTimeout(expire) })
+                      }
+                      running.set(sessionID, view)
+                    }
+                    if (transferred && !forceRebuild) for (const update of transferred.updates) view.update(update)
+                    const outcome = transferred && !forceRebuild
+                      ? await transferred.outcome
+                      : clear
+                        ? { stopReason: "end_turn", usage: undefined }
+                        : await client.request<Outcome>("session/prompt", {
+                          sessionId: item.id,
+                          prompt: [...(promptText ? [{ type: "text", text: promptText }] : []), ...attachments],
+                        }, 0)
+                    if (clear) renderer.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Started a fresh Antigravity conversation." } })
+                    // The next turn can resume normally only after ACP accepted the inherited context.
+                    if (!signal.aborted && outcome.stopReason !== "cancelled") {
+                      item.lastMessage = ticket.messageID
+                      await rememberThread(sessionID, item, forked)
+                      remembered = true
+                    }
+                    if (view.cancelled) return
+                    renderer.end()
+                    // This was a complete ACP turn. Do not let the host loop continue it or retry a tool.
+                    const native = {
+                      ...turnMetadata(renderer.contextUsage, outcome.stopReason === "cancelled" ? undefined : appliedEffort),
+                      ...(outcome.usage && { "antigravity/turnUsage": outcome.usage }),
+                    }
+                    controller.enqueue({
+                      type: "finish",
+                      finishReason: { unified: "stop", raw: outcome.stopReason },
+                      providerMetadata: { [providerID]: native },
+                      // ACP aggregates usage across internal requests. OpenCode would display that
+                      // total as a second context count, so keep it in provider metadata instead.
+                      usage: {
+                        inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
+                        outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+                      },
+                    })
+                    controller.close()
+                    return
+                  } catch (error) {
+                    // 1.5.23 standardized -32002 on session/prompt, session/set_model, and session/set_config_option.
+                    // If a cached ACP session disappeared before any output streamed, evict and rebuild once.
+                    if (
+                      error instanceof AcpError && error.code === -32002 &&
+                      attempt === 0 && !transferred && !clear && !renderer.emitted
+                    ) {
+                      threads.delete(sessionID)
+                      await ctx.storage.remove(`acp/${sessionID}`).catch(() => {})
+                      remembered = true // Already gone on server; skip session/close in finally.
+                      continue
+                    }
+                    throw error
+                  } finally {
+                    signal.removeEventListener("abort", cancel)
+                    if (running.get(sessionID) === view) running.delete(sessionID)
+                    if (turns.get(item.id) === view) turns.delete(item.id)
+                    if (!remembered && !turns.has(item.id) && caps.sessionCapabilities?.close)
+                      await client.request("session/close", { sessionId: item.id }).catch(() => {})
                   }
-                  if (transferred) for (const update of transferred.updates) view.update(update)
-                  const outcome = transferred
-                    ? await transferred.outcome
-                    : clear
-                      ? { stopReason: "end_turn", usage: undefined }
-                      : await client.request<Outcome>("session/prompt", {
-                        sessionId: item.id,
-                        prompt: [...(promptText ? [{ type: "text", text: promptText }] : []), ...attachments],
-                      }, 0)
-                  if (clear) renderer.update({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "Started a fresh Antigravity conversation." } })
-                  // The next turn can resume normally only after ACP accepted the inherited context.
-                  if (!signal.aborted && outcome.stopReason !== "cancelled") {
-                    item.lastMessage = ticket.messageID
-                    await rememberThread(sessionID, item, forked)
-                    remembered = true
-                  }
-                  if (view.cancelled) return
-                  renderer.end()
-                  // This was a complete ACP turn. Do not let the host loop continue it or retry a tool.
-                  const native = {
-                    ...turnMetadata(renderer.contextUsage, outcome.stopReason === "cancelled" ? undefined : appliedEffort),
-                    ...(outcome.usage && { "antigravity/turnUsage": outcome.usage }),
-                  }
-                  controller.enqueue({
-                    type: "finish",
-                    finishReason: { unified: "stop", raw: outcome.stopReason },
-                    providerMetadata: { [providerID]: native },
-                    // ACP aggregates usage across internal requests. OpenCode would display that
-                    // total as a second context count, so keep it in provider metadata instead.
-                    usage: {
-                      inputTokens: { total: undefined, noCache: undefined, cacheRead: undefined, cacheWrite: undefined },
-                      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
-                    },
-                  })
-                  controller.close()
-                } finally {
-                  signal.removeEventListener("abort", cancel)
-                  if (running.get(sessionID) === view) running.delete(sessionID)
-                  if (turns.get(item.id) === view) turns.delete(item.id)
-                  if (!remembered && !turns.has(item.id) && caps.sessionCapabilities?.close)
-                    await client.request("session/close", { sessionId: item.id }).catch(() => {})
                 }
               })().catch((error) => {
                 if (!view.cancelled) controller.error(status(error))
@@ -726,10 +1045,10 @@ export default Plugin.define({
       const fallback = conversationHistory(transcript, false)
       const recap = compactionRecap(transcript)
       let item = threads.get(sessionID)
-      if (!item && availableCommands.has("compact")) {
-        const linked = await connect(fullAccess && event.agent !== "plan")
+      if (!item && advertisedCommands.has("compact")) {
+        const linked = await connect(useUnrestrictedChannel(sessionID, event.agent))
         const session = await ctx.session.get({ sessionID })
-        const restored = await thread(sessionID, messages, Boolean(session.fork), linked, false)
+        const restored = await thread(sessionID, messages, session.fork, linked, false)
         if (!restored.history) {
           item = restored.item
           await rememberThread(sessionID, item, Boolean(session.fork))
@@ -743,7 +1062,11 @@ export default Plugin.define({
         ...(item?.lastMessage ? { "antigravity/lastMessage": item.lastMessage } : {}),
         ...(fallback ? { recent: fallback } : {}),
       }
-      if (!item || !(item.connection.commands.get(item.id) ?? availableCommands).has("compact")) {
+      const sessionCommands = item?.connection.commands.get(item.id)
+      const hasCompact = sessionCommands
+        ? sessionCommands.some((command) => command.name === "compact")
+        : advertisedCommands.has("compact")
+      if (!item || !hasCompact) {
         event.result = { summary: recap || "Saved conversation history for recovery.", metadata }
         return
       }
@@ -753,23 +1076,23 @@ export default Plugin.define({
         model.providerID === providerID && model.id === event.model.id)
       const variant = model?.variants?.find((variant) => variant.id === event.model.variant)
       const effort = text(variant?.settings?.effort) || event.model.variant || text(model?.settings?.effort)
-      await select(client, item, "model", event.model.id)
-      if (effort) await select(client, item, "thought_level", effort)
-      const appliedEffort = find(item.options, "thought_level")?.currentValue
       const operation = new AbortController()
       const signal = AbortSignal.any([operation.signal, lifetime.signal])
       let reply = ""
       let contextUsage: ContextUsage | undefined
-      turns.set(item.id, {
-        sessionID, agent: event.agent, signal, cancelled: false,
-        update(value) {
-          const update = value as { sessionUpdate?: string; content?: { type?: string; text?: string } }
-          if (update.sessionUpdate === "usage_update") contextUsage = readContextUsage(update) ?? contextUsage
-          if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text")
-            reply += text(update.content.text)
-        },
-      })
       try {
+        await select(client, item, "model", event.model.id)
+        if (effort) await select(client, item, "thought_level", effort)
+        const appliedEffort = find(item.options, "thought_level")?.currentValue
+        turns.set(item.id, {
+          sessionID, agent: event.agent, signal, cancelled: false,
+          update(value) {
+            const update = value as { sessionUpdate?: string; content?: { type?: string; text?: string } }
+            if (update.sessionUpdate === "usage_update") contextUsage = readContextUsage(update) ?? contextUsage
+            if (update.sessionUpdate === "agent_message_chunk" && update.content?.type === "text")
+              reply += text(update.content.text)
+          },
+        })
         const outcome = await client.request<{ stopReason: string }>("session/prompt", {
           sessionId: item.id, prompt: [{ type: "text", text: "/compact" }],
         }, 120_000)
@@ -780,6 +1103,14 @@ export default Plugin.define({
           metadata,
           ...(native && { native }),
         }
+      } catch (error) {
+        if (error instanceof AcpError && error.code === -32002) {
+          threads.delete(sessionID)
+          await ctx.storage.remove(`acp/${sessionID}`).catch(() => {})
+          event.result = { summary: recap || "Saved conversation history for recovery.", metadata }
+          return
+        }
+        throw error
       } finally {
         operation.abort()
         turns.delete(item.id)
@@ -823,13 +1154,20 @@ export default Plugin.define({
         }
         const id = event.data.sessionID
         const current = threads.get(id)
+        const stored = current ? undefined : await ctx.storage.get(`acp/${id}`).catch(() => undefined)
+        const record = stored && typeof stored === "object" && !Array.isArray(stored) ? stored : undefined
+        const acpId = current?.id ?? text(record?.id ?? stored)
         threads.delete(id)
         work.delete(id)
+        sessionModes.delete(id)
+        sessionPinnedRestricted.delete(id)
+        emitSteps(id, [])
         clearTimeout(detached.get(id)?.timer)
         detached.delete(id)
         for (const question of questions.values()) if (question.form.sessionID === id) question.finish()
         if (current?.connection.caps.sessionCapabilities?.close)
           await current.connection.client.request("session/close", { sessionId: current.id }).catch(() => {})
+        if (cleanDeletedSessions && acpId) void cleanConversations(cwd, [acpId])
         await ctx.storage.remove(`acp/${id}`)
         if (attachmentDirectory)
           await attachmentDirectory.then((path) => rm(join(path, id), { recursive: true, force: true })).catch(() => {})
@@ -846,10 +1184,12 @@ export default Plugin.define({
       const { client, caps } = connection
       let sessionId: string | undefined
       try {
-        const setup = await client.request<Setup>("session/new", { cwd, mcpServers: [] })
+        const setup = await client.request<Setup>("session/new", sessionInput(caps))
         sessionId = setup.sessionId
         if (!sessionId) throw new Error("Antigravity did not return a conversation ID.")
-        const catalog = { id: sessionId, options: configs(setup), connection }
+        const optionList = configs(setup)
+        recordModes(optionList)
+        const catalog = { id: sessionId, options: optionList, connection }
         const model = find(catalog.options, "model")
         const initialEffort = find(catalog.options, "thought_level")?.currentValue
         const choices = options(model)
@@ -903,6 +1243,8 @@ export default Plugin.define({
       } finally {
         if (sessionId && caps.sessionCapabilities?.close)
           await client.request("session/close", { sessionId }).catch(() => {})
+        // 1.5.15 stopped auto-pruning saved conversations; clean the empty probe conversation on disk.
+        if (sessionId) void cleanConversations(cwd, [sessionId])
         if (!active.size && !threads.size) client.close()
       }
     })().catch((error) => { if (!closed) console.warn("Antigravity ACP: could not load models", status(error)) })
@@ -922,13 +1264,79 @@ export default Plugin.define({
   },
 })
 
-type ToolCall = { id: string; name: string; input: unknown; done: boolean }
+type ToolCall = {
+  id: string
+  name?: string
+  title?: string
+  kind?: string
+  locations?: Array<{ path?: string; line?: number | null }>
+  input?: unknown
+  content?: unknown
+  rawOutput?: unknown
+  mcp?: boolean
+  done: boolean
+}
+
+function asRecord(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {}
+}
+
+function lineNumber(value: unknown) {
+  return typeof value === "number" && Number.isInteger(value) && value > 0 ? value : undefined
+}
+
+function displayTool(call: ToolCall) {
+  const name = call.name || call.title || "Antigravity tool"
+  const input = asRecord(call.input)
+  if (call.mcp) {
+    // An MCP tool can advertise a built-in name or kind without being a file read or shell command.
+    const displayName = ["read", "shell", "bash"].includes(name) ? `mcp_${name}` : name
+    return { name: displayName, input: call.input }
+  }
+
+  const location = call.locations?.[0]
+  const path = text(input.path) || text(input.Path) || text(input.filePath) || text(location?.path)
+  if (name === "read_file" || name === "read" || (call.kind === "read" && path)) {
+    const offset = lineNumber(input.offset) ?? lineNumber(input.StartLine) ?? lineNumber(location?.line)
+    const end = lineNumber(input.EndLine)
+    const start = offset ?? 1
+    const limit = lineNumber(input.limit) ?? (end !== undefined && end >= start ? end - start + 1 : undefined)
+    return { name: "read", input: { ...input, path: path || undefined, offset, limit } }
+  }
+
+  const command = text(input.command) || text(input.CommandLine)
+  if (name === "run_command" || name === "shell" || name === "bash" || (call.kind === "execute" && command)) {
+    const workdir = text(input.workdir) || text(input.Cwd)
+    return { name: "shell", input: { ...input, command: command || undefined, workdir: workdir || undefined } }
+  }
+
+  return { name, input: call.input }
+}
+
+function shellOutput(content: unknown) {
+  if (typeof content === "string") return content
+  if (!Array.isArray(content)) {
+    const output = asRecord(content).output
+    return typeof output === "string" ? output : undefined
+  }
+  const lines: string[] = []
+  for (const part of content) {
+    if (part?.type !== "content" || part.content?.type !== "text" || typeof part.content.text !== "string") return
+    lines.push(part.content.text)
+  }
+  return lines.join("\n")
+}
+
 function render(controller: ReadableStreamDefaultController<LanguageModelV3StreamPart>) {
   const calls = new Map<string, ToolCall>()
   let contextUsage: ContextUsage | undefined
   let last: "text" | "reasoning" | undefined
   let index = 0
-  const send = (event: LanguageModelV3StreamPart) => controller.enqueue(event)
+  let emitted = false
+  const send = (event: LanguageModelV3StreamPart) => {
+    emitted = true
+    controller.enqueue(event)
+  }
   const end = () => {
     if (last) send({ type: `${last}-end`, id: String(index) })
     last = undefined
@@ -936,20 +1344,33 @@ function render(controller: ReadableStreamDefaultController<LanguageModelV3Strea
   function settle(call: ToolCall, state: string, content?: unknown) {
     if (call.done) return
     call.done = true
-    send({ type: "tool-call", toolCallId: call.id, toolName: call.name, input: JSON.stringify(call.input ?? {}), providerExecuted: true })
+    const { name, input } = displayTool(call)
+    const output = name === "shell" ? shellOutput(content) : undefined
+    const fallback = { status: state, ...(content === undefined ? {} : { content }) }
+    send({ type: "tool-call", toolCallId: call.id, toolName: name, input: JSON.stringify(input ?? {}), providerExecuted: true })
     send({
-      type: "tool-result", toolCallId: call.id, toolName: call.name,
-      result: { status: state, ...(content === undefined ? {} : { content }) },
+      type: "tool-result", toolCallId: call.id, toolName: name,
+      result: state === "completed" ? output ?? fallback : output || fallback,
       isError: state !== "completed",
     })
   }
   return {
     get contextUsage() { return contextUsage },
+    get emitted() { return emitted },
     update(raw: unknown) {
       if (!raw || typeof raw !== "object") return
       const update = raw as {
-        sessionUpdate?: string; content?: { type?: string; text?: string }; toolCallId?: string
-        name?: string; title?: string; rawInput?: unknown; status?: string
+        sessionUpdate?: string
+        content?: unknown
+        toolCallId?: string
+        name?: string | null
+        title?: string | null
+        kind?: string | null
+        locations?: ToolCall["locations"] | null
+        rawInput?: unknown
+        rawOutput?: unknown
+        status?: string
+        _meta?: { is_mcp_tool_call?: boolean }
       }
       const type = update.sessionUpdate
       if (type === "usage_update") {
@@ -957,29 +1378,87 @@ function render(controller: ReadableStreamDefaultController<LanguageModelV3Strea
         return
       }
       if (type === "agent_message_chunk" || type === "agent_thought_chunk") {
-        if (update.content?.type !== "text" || !update.content.text) return
+        const chunk = update.content as { type?: string; text?: string } | undefined
+        if (chunk?.type !== "text" || !chunk.text) return
         const kind = type === "agent_message_chunk" ? "text" : "reasoning"
         if (kind !== last) {
           end()
           send({ type: `${kind}-start`, id: String(++index) })
           last = kind
         }
-        send({ type: `${kind}-delta`, id: String(index), delta: update.content.text })
+        send({ type: `${kind}-delta`, id: String(index), delta: chunk.text })
         return
       }
       if ((type !== "tool_call" && type !== "tool_call_update") || !update.toolCallId) return
-      end()
       const id = update.toolCallId
-      const call = calls.get(id) ?? { id, name: text(update.name || update.title) || "Antigravity tool", input: update.rawInput, done: false }
+      const call: ToolCall = calls.get(id) ?? { id, done: false }
+      if (call.done) return
+      end()
       calls.set(id, call)
-      if (update.rawInput !== undefined) call.input = update.rawInput
-      if (update.status === "completed" || update.status === "failed") settle(call, update.status, update.content)
+      if (update.name) call.name = update.name
+      if (update.title) call.title = update.title
+      if (update.kind) call.kind = update.kind
+      if (update.locations?.length) call.locations = update.locations
+      if (update._meta?.is_mcp_tool_call) call.mcp = true
+      if (update.rawInput != null) call.input = update.rawInput
+      if (update.content != null && (!Array.isArray(update.content) || update.content.length > 0 || call.content === undefined)) {
+        call.content = update.content
+      }
+      if (update.rawOutput != null) call.rawOutput = update.rawOutput
+      if (update.status === "completed" || update.status === "failed" || update.status === "cancelled") {
+        const hasContent = call.content !== undefined && (!Array.isArray(call.content) || call.content.length > 0)
+        settle(call, update.status, hasContent ? call.content : call.rawOutput)
+      }
     },
     end() {
       end()
-      for (const call of calls.values()) settle(call, "incomplete")
+      for (const call of calls.values()) {
+        const hasContent = call.content !== undefined && (!Array.isArray(call.content) || call.content.length > 0)
+        settle(call, "incomplete", hasContent ? call.content : call.rawOutput)
+      }
     },
   }
+}
+
+function diffLines(value: string | null | undefined) {
+  if (!value) return []
+  const trimmed = value.endsWith("\n") ? value.slice(0, -1) : value
+  return trimmed ? trimmed.split("\n") : []
+}
+
+export function formatPermissionPatch(
+  diffs: Array<{ path?: string; oldText?: string | null; newText?: string }>,
+  maxLines = 200,
+): string | undefined {
+  if (!diffs.length) return
+  const out: string[] = []
+  let lineCount = 0
+  let currentPath: string | undefined
+  let omitted = 0
+  for (const diff of diffs) {
+    if (!diff.path) continue
+    const oldLines = diffLines(diff.oldText)
+    const newLines = diffLines(diff.newText)
+    const hunkSize = oldLines.length + newLines.length
+    if (lineCount > 0 && lineCount + hunkSize > maxLines) {
+      omitted++
+      continue
+    }
+    if (lineCount === 0 && hunkSize > maxLines) return undefined
+    if (diff.path !== currentPath) {
+      out.push(`--- ${diff.path}`, `+++ ${diff.path}`)
+      currentPath = diff.path
+    }
+    out.push(
+      `@@ -${oldLines.length ? 1 : 0},${oldLines.length} +${newLines.length ? 1 : 0},${newLines.length} @@`,
+      ...oldLines.map((line) => `-${line}`),
+      ...newLines.map((line) => `+${line}`),
+    )
+    lineCount += hunkSize
+  }
+  if (!out.length) return
+  if (omitted > 0) out.push(`# ... ${omitted} more edit hunk${omitted === 1 ? "" : "s"} omitted`)
+  return out.join("\n")
 }
 
 async function permission(ctx: Context, view: View | undefined, params: {
@@ -999,19 +1478,14 @@ async function permission(ctx: Context, view: View | undefined, params: {
   if (!allow) return cancelled
   const call = params.toolCall
   const title = text(call?.title) || "Antigravity tool"
-  const diff = call?.content?.find((part) => part.type === "diff" && part.path)
-  const locations = [...new Set([...(call?.locations?.map((location) => location.path) ?? []), diff?.path].filter((path): path is string => !!path))]
-  const action = ({ edit: "edit", delete: "edit", move: "edit", execute: "shell", read: "read", search: "grep", fetch: "webfetch" } as Record<string, string>)[call?.kind ?? ""] ?? (diff ? "edit" : "antigravity")
+  const diffs = call?.content?.filter((part) => part.type === "diff" && part.path) ?? []
+  const locations = [...new Set([
+    ...(call?.locations?.map((location) => location.path) ?? []),
+    ...diffs.map((diff) => diff.path),
+  ].filter((path): path is string => !!path))]
+  const action = ({ edit: "edit", delete: "edit", move: "edit", execute: "shell", read: "read", search: "grep", fetch: "webfetch" } as Record<string, string>)[call?.kind ?? ""] ?? (diffs.length ? "edit" : "antigravity")
   const command = text(call?.rawInput?.command || call?.rawInput?.CommandLine)
-  const oldLines = diff?.oldText?.trimEnd().split("\n") ?? []
-  const newLines = diff?.newText?.trimEnd().split("\n") ?? []
-  const patch = diff?.path && oldLines.length + newLines.length <= 200
-    ? [
-        `--- ${diff.path}`, `+++ ${diff.path}`,
-        `@@ -${oldLines.length ? 1 : 0},${oldLines.length} +${newLines.length ? 1 : 0},${newLines.length} @@`,
-        ...oldLines.map((line) => `-${line}`), ...newLines.map((line) => `+${line}`),
-      ].join("\n")
-    : undefined
+  const patch = formatPermissionPatch(diffs)
   const choice = await ctx.permission.assert({
     sessionID: view.sessionID,
     agent: view.agent,

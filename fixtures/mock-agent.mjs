@@ -1,8 +1,40 @@
 #!/usr/bin/env node
+import { appendFileSync } from "node:fs"
 import { createInterface } from "node:readline"
+
+// Handle non-ACP CLI subcommands used by the plugin (agy usage --json, agy conversations clean --yes <id>).
+if (process.argv[2] === "usage") {
+  process.stdout.write(JSON.stringify({
+    status: "SUCCESS",
+    command: {
+      name: "usage",
+      data: {
+        groups: [
+          {
+            name: "Gemini Models",
+            description: "Models within this group: Gemini test, Gemini other",
+            buckets: [
+              { id: "gemini-5h", name: "Five Hour Limit Remaining", description: "It will fully refresh in 45 minutes.", window: "5h", remaining_fraction: 0.78 },
+              { id: "gemini-weekly", name: "Weekly Limit Remaining", description: "It will fully refresh in 3 days, 2 hours.", window: "weekly", remaining_fraction: 0.53 },
+            ],
+          },
+        ],
+      },
+    },
+  }) + "\n")
+  process.exit(0)
+}
+if (process.argv[2] === "conversations" && process.argv[3] === "clean") {
+  if (process.env.AGY_MOCK_CLEAN_LOG) {
+    const ids = process.argv.slice(4).filter((arg) => !arg.startsWith("-"))
+    appendFileSync(process.env.AGY_MOCK_CLEAN_LOG, ids.join("\n") + "\n")
+  }
+  process.exit(0)
+}
 
 const fullAccess = process.argv.includes("--dangerously-skip-permissions")
 const exerciseFeatures = process.env.AGY_MOCK_FEATURES === "1"
+const exerciseUpgrades = process.env.AGY_MOCK_UPGRADES === "1"
 const send = (message) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n")
 const configOptions = [
   { id: "model", category: "model", type: "select", currentValue: "gemini-test", options: [
@@ -15,25 +47,33 @@ const configOptions = [
     { value: "low", name: "Low" }, { value: "high", name: "High" }, { value: "xhigh", name: "Extra High" },
   ] },
   { id: "mode", category: "mode", type: "select", currentValue: "default", options: [
-    { value: "default", name: "Default" }, { value: "plan", name: "Plan" },
+    { value: "default", name: "Default", description: "Ask before edits and commands." },
+    { value: "accept-edits", name: "Accept edits", description: "Approve workspace edits without asking." },
+    { value: "auto", name: "Auto", description: "Approve edits and safe commands automatically." },
+    { value: "plan", name: "Plan", description: "Plan carefully before executing a task." },
   ] },
 ]
 let approvalFor
 let slow
 let questionFor
+let urlQuestionFor
 let firstFeatureSession
 let compactedSession
 let freshFeatureSession
 let rewindFeatureSession
+let vanishedOnce = false
+let lastNewParams
 const sessionId = fullAccess ? "unrestricted-test" : "test"
 let currentSession = sessionId
 let sessionCount = 0
 let forkSource
 const forkSessions = new Set()
+const nativeForkSessions = new Set()
 const variantSessions = new Map()
 const update = (update) => send({ method: "session/update", params: { sessionId: currentSession, update } })
 const chunk = (sessionUpdate, text) => update({ sessionUpdate, content: { type: "text", text } })
 const result = (id, value) => send({ id, result: value })
+const error = (id, code, message) => send({ id, error: { code, message } })
 const rl = createInterface({ input: process.stdin })
 rl.on("line", (line) => {
   const { id, method, params, result: reply } = JSON.parse(line)
@@ -41,32 +81,70 @@ rl.on("line", (line) => {
     case "initialize":
       return result(id, {
         protocolVersion: 1,
-        ...(exerciseFeatures ? { agentInfo: { name: "Mock Antigravity", version: "1.5.18" } } : {}),
+        ...(exerciseFeatures || exerciseUpgrades ? { agentInfo: { name: "Mock Antigravity", version: "1.5.24" } } : {}),
         agentCapabilities: {
           loadSession: true, promptCapabilities: { image: true, embeddedContext: true },
-          sessionCapabilities: { list: {}, close: {}, resume: {} },
+          sessionCapabilities: {
+            list: {}, close: {}, resume: {},
+            ...(exerciseUpgrades ? { fork: {}, additionalDirectories: {} } : {}),
+          },
+          ...(exerciseUpgrades ? {
+            auth: { logout: {} },
+            _meta: { antigravity: { tier: true, systemPrompt: { append: true } } },
+          } : {}),
         },
+        ...(exerciseUpgrades ? {
+          authMethods: [
+            { id: "oauth-personal", name: "Log in with Google" },
+            { id: "gemini-api-key", name: "Gemini API key" },
+          ],
+        } : {}),
       })
     case "session/new":
     case "session/load":
     case "session/resume":
+    case "session/fork":
       if ("systemPrompt" in params || params.mcpServers.length) throw Error("Expected a thin client")
-      currentSession = params.sessionId ?? (sessionCount++ === 0 ? sessionId : `${sessionId}-${sessionCount}`)
+      if (method === "session/new") lastNewParams = params
+      if (method === "session/fork") {
+        currentSession = `forked-${++sessionCount}`
+        nativeForkSessions.add(currentSession)
+      } else {
+        currentSession = params.sessionId ?? (sessionCount++ === 0 ? sessionId : `${sessionId}-${sessionCount}`)
+      }
       configOptions[0].currentValue = "gemini-test"
       configOptions[1].currentValue = "low"
       configOptions[1].options = [{ value: "low", name: "Low" }, { value: "high", name: "High" }, { value: "xhigh", name: "Extra High" }]
+      configOptions[2].currentValue = "default"
       if (method === "session/load") {
         chunk("user_message_chunk", "Old question")
         chunk("agent_message_chunk", exerciseFeatures && params.sessionId === "mock-child-session"
           ? "Read-only child transcript" : "Old answer")
       }
-      if (exerciseFeatures) update({ sessionUpdate: "available_commands_update", availableCommands: [{ name: "compact" }] })
+      if (exerciseFeatures || exerciseUpgrades) {
+        update({
+          sessionUpdate: "available_commands_update",
+          availableCommands: [
+            { name: "compact", description: "Compact conversation history" },
+            { name: "boost", description: "Invoke the Boost multi-agent orchestrator" },
+            { name: "goal", description: "Run until the specified goal is finished" },
+          ],
+        })
+      }
       return result(id, { sessionId: currentSession, configOptions })
     case "session/list":
-      return result(id, { sessions: [{ sessionId: "old", title: "Old chat" }] })
+      return result(id, {
+        sessions: [{ sessionId: "old", title: "Old chat", cwd: params.cwd, updatedAt: "2026-12-04T12:00:00Z" }],
+      })
     case "session/close":
       return result(id, {})
+    case "logout":
+      return result(id, {})
     case "session/set_config_option":
+      if (exerciseUpgrades && params.sessionId === "vanished-session" && !vanishedOnce) {
+        vanishedOnce = true
+        return error(id, -32002, "Session not found: vanished-session")
+      }
       configOptions.find((option) => option.id === params.configId).currentValue = params.value
       if (params.configId === "model") {
         const levels = {
@@ -83,6 +161,139 @@ rl.on("line", (line) => {
     case "session/prompt": {
       currentSession = params.sessionId
       const text = params.prompt[0]?.text
+      if (text?.startsWith("Pasted first line")) {
+        if (text.trimEnd() !== "Pasted first line\nPasted second line\nPasted third line")
+          throw Error("The multiline paste was not forwarded intact")
+        chunk("agent_message_chunk", "All pasted lines reached Antigravity")
+        return result(id, { stopReason: "end_turn" })
+      }
+      const image = params.prompt.find((block) => block.type === "image")
+      if (image) {
+        if (image.mimeType !== "image/png" || Buffer.from(image.data, "base64").subarray(0, 8).toString("hex") !== "89504e470d0a1a0a")
+          throw Error("Expected a PNG image in the ACP prompt")
+        chunk("agent_message_chunk", "Pasted image reached Antigravity")
+        return result(id, { stopReason: "end_turn" })
+      }
+      if (text === "Check activity summary") {
+        update({
+          sessionUpdate: "tool_call", toolCallId: "read-fixture", name: "read_file", kind: "read",
+          status: "in_progress", rawInput: { Path: "fixture.txt", StartLine: 2, EndLine: 4 },
+        })
+        update({
+          sessionUpdate: "tool_call_update", toolCallId: "read-fixture", title: "Finished reading fixture",
+          status: "completed", rawInput: null, rawOutput: "Fixture contents",
+        })
+        chunk("agent_thought_chunk", "**Checking activity**")
+        update({ sessionUpdate: "tool_call_update", toolCallId: "read-fixture", status: "completed" })
+        chunk("agent_thought_chunk", "\nThe fixture has been read.")
+        update({
+          sessionUpdate: "tool_call", toolCallId: "another-read", kind: "read", title: "Read second fixture",
+          locations: [{ path: "second.txt" }], status: "completed",
+        })
+        update({
+          sessionUpdate: "tool_call", toolCallId: "command-fixture", name: "run_command", kind: "execute",
+          rawInput: { CommandLine: "printf 'example\\n'" }, status: "in_progress",
+        })
+        update({
+          sessionUpdate: "tool_call_update", toolCallId: "command-fixture", status: "completed",
+          content: [{ type: "content", content: { type: "text", text: "Antigravity command output" } }],
+        })
+        update({
+          sessionUpdate: "tool_call", toolCallId: "mcp-read-fixture", name: "read", kind: "read",
+          rawInput: { path: "remote resource" }, _meta: { is_mcp_tool_call: true }, status: "completed",
+        })
+        update({
+          sessionUpdate: "tool_call", toolCallId: "generic-fixture", name: "lookup_fixture", kind: "other",
+          status: "completed",
+        })
+        chunk("agent_message_chunk", "Activity summary fixture complete")
+        return result(id, { stopReason: "end_turn" })
+      }
+      if (exerciseUpgrades) {
+        if (text?.endsWith("Trigger vanished session")) {
+          if (!vanishedOnce) {
+            vanishedOnce = true
+            return error(id, -32002, `Session not found: ${currentSession}`)
+          }
+          if (!text.includes("Earlier messages from this OpenCode conversation.")) {
+            throw Error("Expected -32002 recovery to rebuild with OpenCode history")
+          }
+          chunk("agent_message_chunk", "Recovered after -32002")
+          return result(id, { stopReason: "end_turn" })
+        }
+        if (text === "Check native options") {
+          const hasAddDirArg = process.argv.includes("--add-dir")
+          const hasAddDirParam = Array.isArray(lastNewParams?.additionalDirectories) && lastNewParams.additionalDirectories.length > 0
+          const hasAppend = lastNewParams?._meta?.antigravity?.systemPrompt?.append === "OpenCode test append"
+          if (!hasAddDirArg || !hasAddDirParam || !hasAppend) {
+            throw Error(`Missing native options: arg=${hasAddDirArg} param=${hasAddDirParam} append=${hasAppend}`)
+          }
+          update({ sessionUpdate: "session_info_update", title: "Native ACP Title" })
+          chunk("agent_message_chunk", "Native options verified")
+          return result(id, { stopReason: "end_turn" })
+        }
+        if (text === "Check mode") {
+          chunk("agent_message_chunk", `Active ACP mode: ${configOptions[2].currentValue}`)
+          return result(id, { stopReason: "end_turn" })
+        }
+        if (text === "Approve multi diff") {
+          approvalFor = id
+          send({ id: "permission", method: "session/request_permission", params: {
+            sessionId: currentSession,
+            toolCall: {
+              title: "Edit multi.txt",
+              kind: "edit",
+              content: [
+                { type: "diff", path: "multi.txt", oldText: "alpha-old", newText: "alpha-new" },
+                { type: "diff", path: "multi.txt", oldText: "beta-old", newText: "beta-new" },
+              ],
+            },
+            options: [{ kind: "allow_once", optionId: "yes" }, { kind: "reject_once", optionId: "no" }],
+          } })
+          return
+        }
+        if (text === "Run workflow steps") {
+          update({
+            sessionUpdate: "tool_call", toolCallId: "steps-live", title: "Run update_steps", status: "completed",
+            rawInput: { steps: [
+              { title: "Inspect files", status: "done" },
+              { title: "Apply patch", status: "in_progress" },
+            ] },
+          })
+          update({
+            sessionUpdate: "tool_call", toolCallId: "wf-1", title: "Run run_workflow", status: "in_progress",
+            rawInput: { Description: "Parallel module check" },
+          })
+          update({
+            sessionUpdate: "tool_call_update", toolCallId: "wf-1", title: "Run run_workflow", status: "completed",
+            rawOutput: "Workflow finished cleanly",
+          })
+          chunk("agent_message_chunk", "Workflow steps active")
+          return result(id, { stopReason: "end_turn" })
+        }
+        if (text === "Ask url mock") {
+          urlQuestionFor = id
+          send({ id: "url-question", method: "elicitation/create", params: {
+            sessionId: currentSession, mode: "url", message: "Authorize MCP server", url: "https://example.invalid/oauth",
+          } })
+          return
+        }
+        if (text === "Native fork prompt") {
+          if (!nativeForkSessions.has(currentSession)) throw Error("Expected native ACP session/fork")
+          if (text !== "Native fork prompt") throw Error("Native fork should not prepend serialized history")
+          chunk("agent_message_chunk", "Native ACP fork succeeded")
+          return result(id, { stopReason: "end_turn" })
+        }
+        if (text === "Check attached session") {
+          if (currentSession !== "old") throw Error(`Expected attached session 'old', got ${currentSession}`)
+          chunk("agent_message_chunk", "Attached session 'old' answered")
+          return result(id, { stopReason: "end_turn" })
+        }
+        if (text?.startsWith("/boost ")) {
+          chunk("agent_message_chunk", `Boost command ran: ${text}`)
+          return result(id, { stopReason: "end_turn" })
+        }
+      }
       if (text?.startsWith("Check variant ")) {
         const variant = configOptions[1].currentValue || "fixed"
         const previous = variantSessions.get(currentSession) ?? 0
@@ -274,6 +485,11 @@ rl.on("line", (line) => {
         })
         chunk("agent_message_chunk", "Question was answered")
         return result(questionFor, { stopReason: "end_turn" })
+      }
+      if (id === "url-question") {
+        if (reply.action !== "accept") throw Error("URL elicitation was not accepted")
+        chunk("agent_message_chunk", "URL elicitation accepted")
+        return result(urlQuestionFor, { stopReason: "end_turn" })
       }
       if (typeof id === "string" && /^(pick|dismiss)-/.test(id)) {
         const [action, turn] = id.split("-")

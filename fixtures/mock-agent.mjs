@@ -199,7 +199,27 @@ rl.on("line", (line) => {
           content: [{ type: "content", content: { type: "text", text: "Antigravity command output" } }],
         })
         update({
+          sessionUpdate: "tool_call", toolCallId: "edit-fixture", name: "edit_file", kind: "edit",
+          rawInput: { Path: "edited.txt", Target: "before", Replacement: "after" }, status: "in_progress",
+        })
+        update({
+          sessionUpdate: "tool_call_update", toolCallId: "edit-fixture", status: "completed",
+          content: [{ type: "diff", path: "edited.txt", oldText: "before", newText: "after" }],
+        })
+        update({
+          sessionUpdate: "tool_call", toolCallId: "write-fixture", name: "write_file", kind: "edit",
+          rawInput: { Path: "written.txt", Content: "Fixture file contents" }, status: "completed",
+        })
+        update({
+          sessionUpdate: "tool_call", toolCallId: "delete-fixture", kind: "delete", title: "Delete fixture",
+          status: "completed", content: [{ type: "diff", path: "deleted.txt", oldText: "before", newText: "" }],
+        })
+        update({
           sessionUpdate: "tool_call", toolCallId: "mcp-read-fixture", name: "read", kind: "read",
+          rawInput: { path: "remote resource" }, _meta: { is_mcp_tool_call: true }, status: "completed",
+        })
+        update({
+          sessionUpdate: "tool_call", toolCallId: "mcp-edit-fixture", name: "edit", kind: "edit",
           rawInput: { path: "remote resource" }, _meta: { is_mcp_tool_call: true }, status: "completed",
         })
         update({

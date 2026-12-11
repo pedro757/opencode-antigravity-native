@@ -1289,8 +1289,8 @@ function displayTool(call: ToolCall) {
   const name = call.name || call.title || "Antigravity tool"
   const input = asRecord(call.input)
   if (call.mcp) {
-    // An MCP tool can advertise a built-in name or kind without being a file read or shell command.
-    const displayName = ["read", "shell", "bash"].includes(name) ? `mcp_${name}` : name
+    // MCP tools sharing a built-in name should still count as generic tools.
+    const displayName = ["read", "shell", "bash", "edit", "write", "patch", "apply_patch"].includes(name) ? `mcp_${name}` : name
     return { name: displayName, input: call.input }
   }
 
@@ -1308,6 +1308,16 @@ function displayTool(call: ToolCall) {
   if (name === "run_command" || name === "shell" || name === "bash" || (call.kind === "execute" && command)) {
     const workdir = text(input.workdir) || text(input.Cwd)
     return { name: "shell", input: { ...input, command: command || undefined, workdir: workdir || undefined } }
+  }
+
+  const write = name === "write_file" || name === "write"
+  const edit = name === "edit_file" || name === "edit"
+  if (write || edit || call.kind === "edit" || call.kind === "move" || call.kind === "delete") {
+    const diff = Array.isArray(call.content) ? call.content.find((part) => part?.type === "diff" && text(part.path)) : undefined
+    const target = path || text(diff?.path) || undefined
+    const content = input.content ?? input.Content
+    if (write && typeof content === "string") return { name: "write", input: { ...input, path: target, content } }
+    if (write || edit || target) return { name: "edit", input: { ...input, path: target } }
   }
 
   return { name, input: call.input }

@@ -464,7 +464,7 @@ try:
         if not args.full_access:
             send("Check activity summary")
             wait("Activity summary fixture complete")
-            wait("1 command, 1 thought, 2 reads, 2 tools")
+            wait("1 command, 3 edits, 1 thought, 2 reads, 3 tools")
         send("Approve mock")
         if args.full_access:
             wait("Mock edit approved without prompting")

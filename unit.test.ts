@@ -3,9 +3,36 @@ import assert from "node:assert/strict"
 import { fileURLToPath } from "node:url"
 import { spawn } from "node:child_process"
 import { Acp, fetchUsage } from "./acp.ts"
+import { editFiles } from "./edit-diffs.ts"
 import { elicitation, nativeQuestion, readAnswers } from "./questions.ts"
 
 const mockPath = fileURLToPath(new URL("./fixtures/mock-agent.mjs", import.meta.url))
+
+describe("ACP edit diffs", () => {
+  it("converts separate edits into native hunks without marking unchanged lines as edits", () => {
+    const lines = Array.from({ length: 20 }, (_, index) => `line ${index + 1}\n`)
+    const before = lines.join("")
+    const after = lines.with(2, "first edit\n").with(17, "second edit\n").join("")
+    const [change] = editFiles(JSON.stringify({
+      content: [{ type: "diff", path: "notes.txt", oldText: before, newText: after }],
+    }))
+    assert.equal(change.additions, 2)
+    assert.equal(change.deletions, 2)
+    assert.match(change.patch, /@@ -1,6 \+1,6 @@\n line 1\n line 2\n-line 3\n\+first edit/)
+    assert.match(change.patch, /@@ -15,6 \+15,6 @@\n line 15\n line 16\n line 17\n-line 18\n\+second edit/)
+  })
+
+  it("keeps empty lines and the missing-final-newline marker in new files", () => {
+    const [change] = editFiles(JSON.stringify({
+      content: [{ type: "diff", path: "new.txt", newText: "\nlast line" }],
+    }))
+    assert.equal(change.type, "add")
+    assert.equal(change.additions, 2)
+    assert.equal(change.deletions, 0)
+    assert.match(change.patch, /@@ -0,0 \+1,2 @@\n\+\n\+last line\n\\ No newline at end of file\n$/)
+    assert.deepEqual(editFiles("ordinary tool output"), [])
+  })
+})
 
 describe("questions.ts elicitations", () => {
   it("parses multi-select array fields with oneOf and enum and restores typed arrays", () => {

@@ -122,7 +122,8 @@ env = {
     "XDG_DATA_HOME": str(project / "data"),
     "XDG_STATE_HOME": str(project / "state"),
 }
-if not any(value for name, value in vars(args).items() if name != "checkout"):
+activity_smoke = not any(value for name, value in vars(args).items() if name != "checkout")
+if activity_smoke:
     env["OPENCODE_CLI_CONFIG_CONTENT"] = json.dumps({"session": {"verbosity": "low"}})
 if not args.real_catalog:
     env["OPENCODE_ANTIGRAVITY_PATH"] = str(here / "fixtures/mock-agent.mjs")
@@ -136,7 +137,8 @@ if args.upgrades:
     env["AGY_MOCK_CLEAN_LOG"] = str(clean_log)
 program = ["bun", "run", "--cwd", args.checkout, "dev"] if args.checkout else ["opencode"]
 command = ["env", *(f"{key}={value}" for key, value in env.items()), *program, "--standalone", str(directory)]
-tm("new-session", "-d", "-s", "smoke", "-x", "126", "-y", "39", shlex.join(command) + " || read -r _")
+tm("new-session", "-d", "-s", "smoke", "-x", "126", "-y", "56" if activity_smoke else "39",
+   shlex.join(command) + " || read -r _")
 try:
     wait("ctrl+p")
     if args.subagent:
@@ -464,7 +466,14 @@ try:
         if not args.full_access:
             send("Check activity summary")
             wait("Activity summary fixture complete")
-            wait("1 command, 3 edits, 1 thought, 2 reads, 3 tools")
+            summary = "1 command, 3 edits, 1 thought, 2 reads, 3 tools"
+            screen = wait(summary)
+            row, line = next((i, line) for i, line in enumerate(screen.splitlines(), 1) if summary in line)
+            column = line.index(summary) + 2
+            # Expand the native activity summary, then check the diff gutter and both versions.
+            keys("-l", f"\x1b[<0;{column};{row}M\x1b[<0;{column};{row}m")
+            wait("- before")
+            wait("+ after")
         send("Approve mock")
         if args.full_access:
             wait("Mock edit approved without prompting")
